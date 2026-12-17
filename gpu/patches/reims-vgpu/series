@@ -40,3 +40,4 @@ bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch
 bundle-unify-separate-depth-and-stencil-attachments-.patch
 Export-coherence-call-wall-time-through-runtime-diag.patch
 copied-skip-rescanning-read-only-chunks-across-split.patch
+rt_platform-name-the-device-s-pipeline-answers-ident.patch
