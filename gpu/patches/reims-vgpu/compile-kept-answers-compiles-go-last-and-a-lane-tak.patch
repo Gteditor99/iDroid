@@ -30,14 +30,17 @@ none was outstanding to the last that ended, writes one line on stderr:
 background in T ms, K of them taken early by a command buffer that
 named them", with the device's totals.
 
-A create the kext found no deferred slot for waits for its reply, and a
-kept key's is still a Kept compile: it waits behind the other kept
-answers' compiles on two threads where it waited behind them on three.
+A context's Kept compiles are taken newest first. A create the kext
+found no deferred slot for (64 a process) is one its process waits for,
+and the library cannot tell it from one answered at once; but it comes
+after the creates that took the slots, so a kept key's waits behind
+only the Kept compiles already running, not the backlog (on that boot
+21 creates of backboardd's found no slot in one second, 201.7 ms).
 
 Validation: cargo test -p reims-vgpu --features testkit of
 graphics::compile and graphics::answers on macOS (new tests: a lane
 takes the compiles it waits for; kept answers' compiles go after the
-others and hold half the threads; a run's line; of_earlier_run), each
+others, newest first, and hold half the threads; a run's line; of_earlier_run), each
 new pool test failing with its behaviour reverted; the whole lib suite
 on macOS fails the same Vulkan-device tests with and without the
 change. cargo check and clippy of reims-vgpu-vulkan --tests for
@@ -53,8 +56,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../reims-vgpu-vulkan/src/os/linux/hints.rs   |  71 ++++
  crates/reims-vgpu/src/graphics.rs             |  26 +-
  crates/reims-vgpu/src/graphics/answers.rs     |  30 ++
- crates/reims-vgpu/src/graphics/compile.rs     | 319 +++++++++++++++++-
- 6 files changed, 435 insertions(+), 22 deletions(-)
+ crates/reims-vgpu/src/graphics/compile.rs     | 354 +++++++++++++++++-
+ 6 files changed, 469 insertions(+), 23 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
 index 1bd32e2ae79f348b58f20016c0d310d7b0ba7e5f..a70c29261df2525d04699d40373d23081213c3a7 100644
@@ -283,10 +286,10 @@ index 41065e34668b6ac8d1b5ace6a626eba9e1e646ca..5ad7d0cebd2a4c28dca754f087b60e7e
      /// written again past half its capacity, with more newer answers learnt since it was kept
      /// than the kext's table holds, still keeps it, as a pipeline a guest makes on every boot.
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f9055977093e5aca2 100644
+index 19678a730487d98cc8816717c87224efe2fd47ee..db6a1852b3d5f9c76d67d88638ad968c9599fb8e 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -28,6 +28,24 @@
+@@ -28,6 +28,27 @@
  //! took by the walk's first dispatch are made on the walk's thread (`decode::prepass`, "The walk
  //! makes the rest").
  //!
@@ -297,7 +300,10 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
 +//! second of backboardd's on a Galaxy S24 FE). So they go after every other compile, at most half
 +//! the pool's threads at once (one at the least), each at background priority on its thread
 +//! ([`reims_vgpu_vulkan::os::in_background`]), and a command buffer that names one no thread took
-+//! yet takes it ("Taken by a command buffer"). Each run of them, from the first handed over while
++//! yet takes it ("Taken by a command buffer"). A context's are taken newest first: a create the
++//! kext found no deferred slot for (it holds 64 a process) is one its process waits for, and it
++//! comes after the creates that took the slots, so it waits behind those running alone (21 such
++//! creates of backboardd's waited in one second of that boot). Each run of them, from the first handed over while
 +//! none was outstanding to the last that ended, writes a line on stderr: how many it made, its
 +//! wall time, and how many command buffers took, with the device's totals ([`KeptRun`]).
 +//!
@@ -311,7 +317,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
  //! **A thread left to the others.** A driver's compiler can take minutes over one kernel, or not
  //! end, and nothing stops it on its thread. So no context takes the pool's last thread for a
  //! pipeline or a pre-pass: its compiles hold every thread but one at the most (one at the least),
-@@ -213,6 +231,9 @@ pub(crate) enum CompileKind {
+@@ -213,6 +234,9 @@ pub(crate) enum CompileKind {
      /// One dispatch of a `COMMAND_BUFFER`'s pre-pass, made ahead of its walk
      /// ([`super::decode::prepass`]): its object is the command buffer.
      Prepass,
@@ -321,7 +327,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
  }
  
  /// A compile's object: its kind, its id, and the context that created it.
-@@ -321,6 +342,7 @@ struct ContextQueue {
+@@ -321,6 +345,7 @@ struct ContextQueue {
      libraries: VecDeque<Queued>,
      pipelines: VecDeque<Queued>,
      prepasses: VecDeque<Queued>,
@@ -329,7 +335,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
  }
  
  impl ContextQueue {
-@@ -329,6 +351,7 @@ impl ContextQueue {
+@@ -329,6 +354,7 @@ impl ContextQueue {
              CompileKind::Library => &mut self.libraries,
              CompileKind::Pipeline => &mut self.pipelines,
              CompileKind::Prepass => &mut self.prepasses,
@@ -337,7 +343,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          }
      }
  
-@@ -337,11 +360,12 @@ impl ContextQueue {
+@@ -337,11 +363,12 @@ impl ContextQueue {
              CompileKind::Library => !self.libraries.is_empty(),
              CompileKind::Pipeline => !self.pipelines.is_empty(),
              CompileKind::Prepass => !self.prepasses.is_empty(),
@@ -351,7 +357,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      }
  
      fn is_empty(&self) -> bool {
-@@ -368,6 +392,11 @@ struct PoolState {
+@@ -368,6 +395,11 @@ struct PoolState {
      /// pool's, one at the least.
      prepasses_running: usize,
      prepasses_most: usize,
@@ -363,7 +369,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      /// The context that owns the scanout, whose compiles go first.
      favoured: Option<u32>,
      /// The pool is gone (or stopped): the threads end once nothing waits.
-@@ -389,7 +418,9 @@ impl PoolState {
+@@ -389,7 +421,9 @@ impl PoolState {
      /// waits that a thread may take now ("A thread left to the others").
      fn next_of(&self, kind: CompileKind) -> Option<u32> {
          let count = |of: &HashMap<u32, usize>, c: &u32| of.get(c).copied().unwrap_or(0);
@@ -374,7 +380,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
              return None;
          }
          let may = |c: &u32| {
-@@ -411,6 +442,7 @@ impl PoolState {
+@@ -411,11 +445,17 @@ impl PoolState {
              CompileKind::Library,
              CompileKind::Pipeline,
              CompileKind::Prepass,
@@ -382,7 +388,18 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          ]
          .into_iter()
          .find_map(|kind| Some((kind, self.next_of(kind)?)))?;
-@@ -423,14 +455,44 @@ impl PoolState {
+         let queue = self.queues.get_mut(&context)?;
+-        let queued = queue.of(kind).pop_front()?;
++        // Kept answers' compiles newest first (the module doc, "Kept answers' compiles").
++        let queued = if kind == CompileKind::Kept {
++            queue.of(kind).pop_back()
++        } else {
++            queue.of(kind).pop_front()
++        }?;
+         let emptied = queue.is_empty();
+         self.turns.retain(|&c| c != context);
+         if emptied {
+@@ -423,14 +463,44 @@ impl PoolState {
          } else {
              self.turns.push_back(context);
          }
@@ -430,7 +447,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      }
  
      /// A compile of `kind` of `context` ended: the context goes to the back of the turns, behind
-@@ -445,10 +507,12 @@ impl PoolState {
+@@ -445,10 +515,12 @@ impl PoolState {
              }
          };
          one_fewer(&mut self.held);
@@ -447,7 +464,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          }
          if let Some(at) = self.turns.iter().position(|&c| c == context)
              && let Some(c) = self.turns.remove(at)
-@@ -458,6 +522,70 @@ impl PoolState {
+@@ -458,6 +530,70 @@ impl PoolState {
      }
  }
  
@@ -518,7 +535,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
  /// The pool's state, the condition its threads wait on for a compile, its clock, and the
  /// pipeline compiles running and begun ([`Overlap`]).
  struct Shared {
-@@ -557,7 +685,8 @@ impl CompilePool {
+@@ -557,7 +693,8 @@ impl CompilePool {
                          let Some(_making) = exit_gate::making() else {
                              exit_gate::stay()
                          };
@@ -528,7 +545,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
                      }
                  });
              if spawned.is_ok() {
-@@ -567,6 +696,7 @@ impl CompilePool {
+@@ -567,6 +704,7 @@ impl CompilePool {
          let mut state = shared.state.lock();
          state.prepasses_most = started.saturating_sub(1).max(1);
          state.held_most = state.prepasses_most;
@@ -536,7 +553,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          if started == 0 {
              log::warn!(
                  target: "reims_vgpu::graphics",
-@@ -637,6 +767,9 @@ impl CompilePool {
+@@ -637,6 +775,9 @@ impl CompilePool {
          let context = of.context();
          let ahead = state.waiting();
          let handed = (self.shared.now)();
@@ -546,7 +563,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          let queue = state.queues.entry(context).or_default();
          let joins = queue.is_empty();
          queue.of(of.kind).push_back(Queued {
-@@ -654,6 +787,21 @@ impl CompilePool {
+@@ -654,6 +795,21 @@ impl CompilePool {
          self.shared.waiting.notify_one();
      }
  
@@ -568,7 +585,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      /// Context `context` owns the scanout: its compiles go first. A change is logged.
      pub(crate) fn favour(&self, context: u32) {
          let mut state = self.shared.state.lock();
-@@ -718,6 +866,7 @@ impl CompilePool {
+@@ -718,6 +874,7 @@ impl CompilePool {
          while state.waiting() > 0
              || state.running.values().copied().sum::<usize>() > 0
              || state.prepasses_running > 0
@@ -576,7 +593,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
          {
              self.shared.waiting.wait(&mut state);
          }
-@@ -757,6 +906,7 @@ fn kind_name(kind: CompileKind) -> &'static str {
+@@ -757,6 +914,7 @@ fn kind_name(kind: CompileKind) -> &'static str {
          CompileKind::Library => "library",
          CompileKind::Pipeline => "pipeline",
          CompileKind::Prepass => "command buffer's dispatch made ahead",
@@ -584,7 +601,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      }
  }
  
-@@ -775,11 +925,12 @@ fn in_flight_text(of: CompileOf, what: &str) -> String {
+@@ -775,11 +933,12 @@ fn in_flight_text(of: CompileOf, what: &str) -> String {
      text
  }
  
@@ -601,7 +618,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      let Queued {
          of,
          what,
-@@ -797,13 +948,18 @@ fn run(shared: &Shared, queued: Queued) {
+@@ -797,13 +956,18 @@ fn run(shared: &Shared, queued: Queued) {
          if what.is_empty() { "" } else { ": " },
      );
      let text = in_flight_text(of, &what);
@@ -622,7 +639,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      drop(in_flight);
      trace::event("cmpend", &[of.obj_id]);
      let others = pipeline.map(|begun| shared.pipelines.end(begun));
-@@ -827,7 +983,16 @@ fn run(shared: &Shared, queued: Queued) {
+@@ -827,7 +991,16 @@ fn run(shared: &Shared, queued: Queued) {
          made.map_or_else(String::new, |made| format!("; {made}")),
          parts.unwrap_or_default(),
      );
@@ -640,7 +657,7 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
      // Wake waiters (pre-pass limit or snapshot quiesce wait_idle).
      shared.waiting.notify_all();
      reims_vgpu_vulkan::os::make_ended(ended.saturating_duration_since(started));
-@@ -1790,4 +1955,124 @@ mod tests {
+@@ -1790,4 +1963,149 @@ mod tests {
                  .is_err()
          );
      }
@@ -707,6 +724,31 @@ index 19678a730487d98cc8816717c87224efe2fd47ee..e50c6b8ce4f57a4f35ddd47f90559770
 +        );
 +        pool.release();
 +        assert_eq!(started(&starts, 3), ["3", "2", "1"]);
++        pool.wait_idle();
++    }
++
++    /// A context's kept answers' compiles are taken newest first (the module doc, "Kept answers'
++    /// compiles"): with the pool's one thread busy, context 1's three handed over in turn start
++    /// last to first, as a create that found no deferred slot, its process waiting, comes last
++    #[test]
++    fn kept_answers_compiles_go_newest_first() {
++        let pool = pool(1);
++        let starts = Starts::default();
++        pool.hold();
++        compile(
++            &pool,
++            &starts,
++            CompileKind::Pipeline,
++            2,
++            "busy",
++            Duration::ZERO,
++        );
++        assert_eq!(took(&pool, 1), [2]);
++        for name in ["1", "2", "3"] {
++            compile(&pool, &starts, CompileKind::Kept, 1, name, Duration::ZERO);
++        }
++        pool.release();
++        assert_eq!(started(&starts, 4), ["busy", "3", "2", "1"]);
 +        pool.wait_idle();
 +    }
 +

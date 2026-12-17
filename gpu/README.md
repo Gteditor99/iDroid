@@ -401,7 +401,8 @@ device's make of the pipeline, with the milliseconds of that wait. `found no slo
 that could have been answered at once but found every deferred slot taken. An answer given at once
 still leaves the compile to the device: the first command buffer that uses the pipeline waits for
 it on the device's lane. Such a command buffer compiles on its lane's thread those it waits for that
-no compile thread took yet. The compiles of `of an earlier run` creates go after every other, on
+no compile thread took yet. The compiles of `of an earlier run` creates go after every other, a
+process's newest first (a create that found no slot comes after those that took the slots), on
 half the compile threads at most, at nice 10. Each run of them ends with the line
 `reims-vgpu: pipelines of earlier runs' answers: N made in the background in T ms, K of them taken
 early by a command buffer that named them`, with the totals since the device began. A boot's first
