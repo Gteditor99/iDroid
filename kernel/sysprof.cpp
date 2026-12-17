@@ -145,7 +145,7 @@ bool blocking(Call call) {
   if (call.kind != Kind::Bsd) return false;
   if (call.detail) {
     const auto& f = call.detail->futex;
-    return f.wake ? f.result > 0 : f.result != -EAGAIN;
+    return f.wake ? f.result > 0 : f.result == 0 || f.result == -ETIMEDOUT || f.result == -EINTR;
   }
   return call.number == B___semwait_signal || call.number == B___semwait_signal_nocancel ||
          call.number == B_mach_eventlink_wait_until || call.number == B_mach_eventlink_signal_wait_until;
@@ -236,6 +236,9 @@ void dump(uint64_t swap, uint64_t gap, const std::map<int, std::string>& proc_na
     auto& state = table->owners[slot];
     unsigned tid = state.load(std::memory_order_relaxed);
     if (!tid) continue;
+    // Growing the vector while copying would exclude this writer during allocation.
+    if (samples.capacity() - samples.size() < kEvents)
+      samples.reserve(std::max(samples.size() + kEvents, 2 * samples.capacity()));
     if ((tid & kCopying) || !state.compare_exchange_strong(tid, tid | kCopying, std::memory_order_acquire)) {
       ++busy;
       continue;
@@ -470,13 +473,13 @@ void flush(uint64_t end) {
     }
     Row copy = r;
     state.store(kEmpty, std::memory_order_release);
-    if (copy.pid > 0 && copy.program[0]) proc_names[copy.pid] = copy.program;
     if (copy.kind == Kind::Gap) gaps.emplace_back(copy.bucket, copy.stats.max);
     if (copy.bucket < end - kSecond) {
       if (copy.kind == Kind::Gap) {
         logf("sysprof: HITCH end_ns=%" PRIu64 " swap_ns=%" PRIu64 " gap_ns=%" PRIu64 " late=1",
              (copy.bucket / kSecond + 1) * kSecond, copy.bucket, copy.stats.max);
       } else {
+        if (copy.pid > 0 && copy.program[0]) proc_names[copy.pid] = copy.program;
         late += copy.stats.count;
       }
     } else if (copy.kind != Kind::Gap) {

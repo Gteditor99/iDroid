@@ -119,6 +119,7 @@ int main() {
     if (!pid) {
       lines.clear();
       fn();
+      fflush(stdout);
       _exit(0);
     }
     int st = 0;
@@ -358,6 +359,26 @@ int main() {
       prev_end = end_ns;
     }
     assert(slow_count == 50);
+  });
+
+  // All gaps in a second get events, even though only the longest gets a summary.
+  run_isolated([&]() {
+    assert(init());
+    for (uint64_t i = 0; i < 11; ++i) {
+      uint64_t queued = 100 * sec + (100 + i * 80) * ms;
+      record(39, 101, "backboardd", {Kind::Bsd, gen::B_read}, queued, ms, "worker");
+      swap(queued - 60 * ms, queued);
+    }
+    flush(101 * sec);
+    std::vector<std::string> swaps;
+    for (const auto& line : lines) {
+      if (!line.starts_with("sysprof: EVENT ")) continue;
+      auto stamp = line.substr(0, line.find(" gap_ns="));
+      if (swaps.empty() || swaps.back() != stamp) swaps.push_back(stamp);
+    }
+    assert(swaps.size() == 10);
+    assert(swaps.front() == "sysprof: EVENT swap_ns=100100000000");
+    assert(swaps.back() == "sysprof: EVENT swap_ns=100820000000");
   });
 
   // Wildcard "*" process selector.
