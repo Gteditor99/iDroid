@@ -1528,7 +1528,6 @@ Sys psynch_cvsignal(Ctx& c, const uint64_t* a) {
 struct MutexGrant {
   std::atomic<uint64_t> addr{0};
   std::atomic<uint32_t> grants{0};
-  std::atomic<int> last_dropper{0};
 };
 constexpr int kMutexSlots = 4096;
 MutexGrant g_mutex_grants[kMutexSlots];
@@ -1945,7 +1944,6 @@ void reset_sync_after_fork() {
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
-    g.last_dropper.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
@@ -1972,28 +1970,25 @@ Sys psynch_mutexwait(Ctx& c, uint64_t m) {
   if (!g) return Sys::fail(d::ENOMEM_);
   bool waited = false;
   while (true) {
-    uint32_t v = g->grants.load(std::memory_order_acquire);
+    uint32_t v = g->grants.load();
     if (v > 0) {
-      if (g->grants.compare_exchange_weak(v, v - 1, std::memory_order_acquire)) {
-        if (c.profile)
-          c.profile->futex = {m, waited ? 0 : -EAGAIN, false, g->last_dropper.load(std::memory_order_relaxed)};
+      if (g->grants.compare_exchange_weak(v, v - 1)) {
+        if (c.profile && waited) c.profile->futex = {m, 0, false, 0};
         return Sys::ok(0);
       }
       continue;
     }
-    waited = true;
-    syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+    if (syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0) == 0) waited = true;
   }
 }
 
 Sys psynch_mutexdrop(Ctx& c, uint64_t m, bool record_profile) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
-  if (c.profile && c.th) g->last_dropper.store(c.th->host_tid, std::memory_order_relaxed);
-  g->grants.fetch_add(1, std::memory_order_release);
+  g->grants.fetch_add(1);
   long r = syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
   if (record_profile && c.profile)
-    c.profile->futex = {m, r < 0 ? -errno : static_cast<int>(r), true, c.th ? c.th->host_tid : 0};
+    c.profile->futex = {m, r < 0 ? -errno : static_cast<int>(r), true, 0};
   return Sys::ok(0);
 }
 

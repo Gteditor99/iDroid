@@ -185,20 +185,33 @@ host scripts. To add a new patch to the shared cache:
 gap of at least 60 ms between consecutive displayed swaps' queue times, including
 idle pauses. Match its `swap_ns` to `hitch_ns` in the one-second summary and
 in the 200 ms summary ending at the nearest 50 ms boundary. A late display report
-(`late=1`) only marks the gap. `dropped` counts samples that arrived late or
+(`late=1`) skips the aggregate hitch summary. `dropped` counts samples that arrived late or
 could not claim a counter.
 
-For each swap gap of at least 60 ms (up to 10 dumps per minute, with at most 2
-for pauses ≥ 250 ms), `sysprof` also dumps individual blocking or slow (≥ 1 ms)
-calls from the per-thread rings of selected processes (`--sysprof-processes`,
-default `backboardd,Preferences`) covering `[gap start − 100 ms, gap end]` as
-`sysprof: EVENT ...` lines (capped at 200 longest events per hitch, sorted by
-`end_ns`, with `sysprof: LIMIT ...` when capped/wrapped and `events_dropped` on
-ring contention). Each line carries `swap_ns`, `gap_ns`, `program[pid]`, `tid`,
-`thread`, `call`, `start_ns`, `end_ns`, plus call details: Mach message ids,
-ports, wait state, and sender process/thread; `psynch`/`ulock` futex address,
-result, and definite (`grant_tid`) or unique overlapping (`possible_waker_tid`)
-waker; and `RgfxAccelerator` `WaitCompletions` (`0x107`) wake counts.
+For each gap of at least 60 ms, `sysprof: EVENT` lines show completed calls
+that overlap the interval from 100 ms before the gap through the swap. The
+profiler keeps calls that took at least 1 ms and shorter waits on Mach messages,
+semaphores, timers, event links, locks, condition variables, kernel event queues,
+workqueues, and GPU completions.
+A call still in progress when the reporter reads the ring has no event yet.
+
+By default the profiler keeps 512 events per thread for `backboardd` and
+`Preferences`. Use `--sysprof-processes` to select other programs. Each dump
+shows the 200 longest calls in order of `end_ns`. The reporter allows ten dumps
+per minute, including up to two for pauses of 250 ms or longer. `LIMIT` marks
+truncated dumps, overwritten events, or busy rings. `events_dropped` counts
+events that could not claim a ring.
+
+Match `swap_ns` to the display trace. Each event includes the gap duration,
+process, Android TID, thread name, call, and monotonic start and end times.
+Mach events identify the message IDs and ports. `waited=1` marks a receive
+that entered the wait path. The sender fields identify the delivered message.
+For a read-write lock, `grant_tid` identifies the thread that granted access.
+For other locks and condition variables, `possible_waker_tid` identifies a
+single observed thread that woke waiters at that address in the same process
+during the wait. Linux reports a wake count and leaves the waiter identity
+unknown. `RgfxAccelerator` selector 263 (`0x107`, `WaitCompletions`) reports
+the client's completion counters as `wakes_in` and `wakes_out`.
 
 Each `program[guest_pid]` line lists completed calls and total elapsed `ns`,
 including blocked time. A call belongs to the interval in which it returned,

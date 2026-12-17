@@ -2468,7 +2468,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
       tp = &rel;
     }
-    futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
+    long rc = futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
+    if (c.profile && (rc == 0 || errno == ETIMEDOUT)) c.waited = true;
     g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
   }
 }

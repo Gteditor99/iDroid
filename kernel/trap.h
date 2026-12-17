@@ -23,6 +23,7 @@ struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
   sysprof::Detail* profile = nullptr;
+  bool waited = false;
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
 };
 

@@ -39,6 +39,7 @@ struct Call {
   int destination = 0;  // guest pid for IPC, negative kernel object kind for MIG
   const char* service = nullptr;
   const Detail* detail = nullptr;
+  bool waited = false;
 };
 
 inline uint64_t now_ns() {

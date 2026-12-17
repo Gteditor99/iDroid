@@ -119,6 +119,7 @@ int main() {
     if (!pid) {
       lines.clear();
       fn();
+      fflush(stdout);
       _exit(0);
     }
     int st = 0;
@@ -151,6 +152,10 @@ int main() {
     // Window boundary checks:
     // Ended before first (2800 ms): excluded.
     record(39, 1001, "backboardd", {Kind::Bsd, gen::B_madvise}, 2799 * ms, 5 * ms, "CA Render\tThread");
+    Call queue{Kind::Bsd, gen::B_kevent64};
+    record(39, 1001, "backboardd", queue, 2800 * ms, 100000);
+    queue.waited = true;
+    record(39, 1001, "backboardd", queue, 2801 * ms, 100000);
     // Started before first (2790 ms) and ended inside window (2810 ms): included.
     record(39, 1001, "backboardd", {Kind::Bsd, gen::B_workq_kernreturn}, 2810 * ms, 20 * ms, "CA Render\tThread");
     // Started inside window (2990 ms) and ended after swap (3010 ms): included.
@@ -197,10 +202,10 @@ int main() {
     record(39, 1003, "backboardd", {Kind::Method, 0x107, 0, "RgfxAccelerator", &comp_d},
            2930 * ms, 200000, "RgfxCompletion");
 
-    // psynch_mutexwait with definite grant_tid.
-    Detail mtx_d{};
-    mtx_d.futex = {0x1000, 0, false, 1002};
-    record(39, 1004, "backboardd", {Kind::Bsd, gen::B_psynch_mutexwait, 0, nullptr, &mtx_d},
+    // The rwlock grant goes directly to one waiter. Mutex grants are counted.
+    Detail rw_d{};
+    rw_d.futex = {0x1000, 0, false, 1002};
+    record(39, 1004, "backboardd", {Kind::Bsd, gen::B_psynch_rw_wrlock, 0, nullptr, &rw_d},
            2940 * ms, 3 * ms, "worker-a");
 
     // psynch_cvwait with a unique overlapping short (< 1 ms) psynch_cvsignal from tid=1005.
@@ -237,6 +242,14 @@ int main() {
     record(39, 1006, "backboardd", {Kind::Bsd, gen::B_psynch_cvwait, 0, nullptr, &to_d},
            2990 * ms, 5 * ms, "worker-b");
 
+    Detail mutex_wait{}, mutex_drop{};
+    mutex_wait.futex = {0x6000, 0, false, 0};
+    mutex_drop.futex = {0x6000, 1, true, 0};
+    record(39, 1006, "backboardd", {Kind::Bsd, gen::B_psynch_mutexwait, 0, nullptr, &mutex_wait},
+           2994 * ms, 3 * ms, "worker-b");
+    record(39, 1005, "backboardd", {Kind::Bsd, gen::B_psynch_mutexdrop, 0, nullptr, &mutex_drop},
+           2993 * ms, 10000, "signaler");
+
     // Cross-fork ring write from Preferences child.
     pid_t sub = fork();
     assert(sub >= 0);
@@ -260,19 +273,8 @@ int main() {
       return {};
     };
 
-    // Exactly 11 expected events:
-    // 1. workq_kernreturn (2810ms)
-    // 2. mach_msg2_trap recv (2850ms)
-    // 3. Preferences read (2860ms)
-    // 4. mach_msg2_trap send+recv timeout (2920ms)
-    // 5. WaitCompletions 0x107 (2930ms)
-    // 6. psynch_mutexwait (2940ms)
-    // 7. psynch_cvwait (2960ms)
-    // 8. ulock_wait ambiguous (2980ms)
-    // 9. psynch_cvwait ETIMEDOUT (2990ms)
-    // 10. Preferences fork-io open (2995ms)
-    // 11. RgfxAccelerator.5 overlapping swap (3010ms)
-    assert(evs.size() == 11);
+    assert(evs.size() == 13);
+    assert(find_ev("kevent64").find("end_ns=2801000000") != std::string::npos);
     assert(find_ev("SpringBoard[").empty());
     assert(find_ev("bsd.75.madvise").empty());
     assert(find_ev("futex=0x4000").empty());
@@ -295,8 +297,10 @@ int main() {
     assert(e_comp.find("thread=RgfxCompletion") != std::string::npos);
     assert(e_comp.find("wakes_in=10 wakes_out=11 result=0") != std::string::npos);
 
-    std::string e_mtx = find_ev("futex=0x1000");
-    assert(e_mtx.find("futex_result=0 grant_tid=1002") != std::string::npos);
+    std::string e_rw = find_ev("futex=0x1000");
+    assert(e_rw.find("futex_result=0 grant_tid=1002") != std::string::npos);
+
+    assert(find_ev("psynch_mutexwait").find("futex_result=0 possible_waker_tid=1005") != std::string::npos);
 
     std::string e_cv = find_ev("futex=0x2000");
     assert(e_cv.find("futex_result=0 possible_waker_tid=1005") != std::string::npos);
@@ -355,6 +359,26 @@ int main() {
       prev_end = end_ns;
     }
     assert(slow_count == 50);
+  });
+
+  // All gaps in a second get events, even though only the longest gets a summary.
+  run_isolated([&]() {
+    assert(init());
+    for (uint64_t i = 0; i < 11; ++i) {
+      uint64_t queued = 100 * sec + (100 + i * 80) * ms;
+      record(39, 101, "backboardd", {Kind::Bsd, gen::B_read}, queued, ms, "worker");
+      swap(queued - 60 * ms, queued);
+    }
+    flush(101 * sec);
+    std::vector<std::string> swaps;
+    for (const auto& line : lines) {
+      if (!line.starts_with("sysprof: EVENT ")) continue;
+      auto stamp = line.substr(0, line.find(" gap_ns="));
+      if (swaps.empty() || swaps.back() != stamp) swaps.push_back(stamp);
+    }
+    assert(swaps.size() == 10);
+    assert(swaps.front() == "sysprof: EVENT swap_ns=100100000000");
+    assert(swaps.back() == "sysprof: EVENT swap_ns=100820000000");
   });
 
   // Wildcard "*" process selector.
