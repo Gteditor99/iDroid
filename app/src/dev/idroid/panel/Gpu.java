@@ -463,6 +463,7 @@ final class Gpu {
         // into gpu-host.log, so the exported logs carry the per-pass ordering counts.
         List<String> flags = new ArrayList<>();
         flags.add("-v");  // the once-a-second calls, GPU and pipeline-create lines
+        flags.add("--trace-frames");  // SwapEnd and each stage through producer release
         flags.add("--env");
         flags.add("M2V_TRACE_PASSES=16");
         flags.addAll(Kernel.lines(new File(home, "gpu-host.args")));

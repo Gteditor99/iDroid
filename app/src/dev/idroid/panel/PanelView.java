@@ -2494,6 +2494,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             default:
                 break;
         }
+        // Match contact intervals to gpu-host's monotonic swap_ns without logging positions.
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+            Log.i("iDroid", "contact: down_ns=" + e.getDownTime() * 1000000L + " end_ns=" + timeOf(e));
         return true;
     }
 }

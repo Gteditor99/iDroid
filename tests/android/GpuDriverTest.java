@@ -133,7 +133,8 @@ public class GpuDriverTest {
             if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost adapted GPU");
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
-            if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            List<String> trace = Arrays.asList("-v", "--trace-frames", "--env", "M2V_TRACE_PASSES=16");
+            if (!Gpu.hostFlags(home).equals(trace)) throw new AssertionError("missing gpu-host.args");
             if (!Gpu.needsIdentityPanel(Device.PAD, null))
                 throw new AssertionError("iPad must wait for identity before GPU mode");
             if (!Gpu.needsIdentityPanel(Device.PHONE, null))
@@ -147,10 +148,11 @@ public class GpuDriverTest {
             File argsFile = new File(home, "gpu-host.args");
             try {
                 Files.write(argsFile.toPath(), Arrays.asList(""));
-                if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("empty gpu-host.args");
-                Files.write(argsFile.toPath(), Arrays.asList("-v", "--trace"));
-                if (!Gpu.hostFlags(home).equals(Arrays.asList("-v", "--trace")))
-                    throw new AssertionError("populated gpu-host.args");
+                if (!Gpu.hostFlags(home).equals(trace)) throw new AssertionError("empty gpu-host.args");
+                Files.write(argsFile.toPath(), Arrays.asList("--trace", "--no-frame-hint"));
+                List<String> flags = new java.util.ArrayList<>(trace);
+                flags.addAll(Arrays.asList("--trace", "--no-frame-hint"));
+                if (!Gpu.hostFlags(home).equals(flags)) throw new AssertionError("populated gpu-host.args");
             } finally {
                 Files.deleteIfExists(argsFile.toPath());
             }
