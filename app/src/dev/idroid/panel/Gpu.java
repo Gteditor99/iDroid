@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Hardware rendering (gpu/README.md): the GPU's host, a process of this app beside iOS's.
@@ -647,12 +648,17 @@ final class Gpu {
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at the limit and PanelView asks the panel for its reported rate.
+        // paces its frames at the limit and PanelView asks the panel for that rate, from before
+        // the guest reports it.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
         float allowed = allowedRate(c, small);
-        int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        RefreshMode mode = RefreshMode.current(c);
+        float rate = mode.hz > 0 && allowed > mode.hz ? mode.hz : allowed;
+        int beat = rate >= 10 ? Math.round(rate) : 0;
+        if (beat > 0) Collections.addAll(o, "--refresh", String.valueOf(beat));
+        Log.i(TAG, String.format(Locale.US, "refresh: setting %s, the screen allows %.1f Hz: %s", mode, allowed,
+                beat > 0 ? String.format(Locale.US, "--refresh %d (a frame every %.2f ms)", beat, 1000f / beat)
+                        : "no --refresh (ikernel's 60 Hz)"));
         return o;
     }
 

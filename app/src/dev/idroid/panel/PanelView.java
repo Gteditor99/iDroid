@@ -20,6 +20,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
@@ -40,6 +41,7 @@ import android.widget.FrameLayout;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -382,7 +384,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
-        if (requestedHz > 0) applyRateNow();
+        if (wantedHz() > 0) applyRateNow();
     }
 
     @Override
@@ -1702,12 +1704,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    /**
+     * The guest's rate: as it reports it, or until it does, Settings' refresh limit, which its
+     * beat was set to at boot (none for Auto), so the window does not sit at the peak meanwhile.
+     */
+    private int wantedHz() {
+        return requestedHz > 0 ? requestedHz : Gpu.limitedRate(getContext());
+    }
+
+    /** The rate to ask for now: `wantedHz`, capped at the saver rate (60 Hz) under saver. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        int wanted = wantedHz();
+        if (!saver) return wanted;
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
-        return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
+        return wanted > 0 ? Math.min(hz, wanted) : hz;
     }
 
     /**
@@ -1749,6 +1760,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             attrs.preferredDisplayModeId = best.getModeId();
             attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
+            StringBuilder modes = new StringBuilder();
+            for (Display.Mode m : display.getSupportedModes())
+                modes.append(String.format(Locale.US, "%s%d %dx%d %.1f Hz", modes.length() > 0 ? ", " : "",
+                        m.getModeId(), m.getPhysicalWidth(), m.getPhysicalHeight(), m.getRefreshRate()));
+            Log.i("iDroid", String.format(Locale.US,
+                    "refresh: setting %s, iOS %s; display %d's modes %s (mode %d now); the window asks for mode %d"
+                            + " (%.1f Hz) and its layer for %d Hz",
+                    Gpu.RefreshMode.current(getContext()),
+                    requestedHz > 0 ? "reports " + requestedHz + " Hz" : "has not reported its rate",
+                    display.getDisplayId(), modes, now.getModeId(), best.getModeId(), rate, hz));
         });
     }
 
