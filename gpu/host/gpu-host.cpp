@@ -74,6 +74,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -102,6 +103,7 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "pipeline_creates.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -377,6 +379,7 @@ struct Client {
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   uint64_t refusal_cache_hits = 0;             // -v: cached pipeline refusals answered without posting
+  PipelineCreates pipeline_creates;            // -v: pipeline creates answered at once or waited for
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
@@ -828,6 +831,15 @@ class Host {
   static constexpr uint32_t kDeferredPerContext = 64;
   using DeferredAnswers = RgfxDeferredAnswers<kDeferredAnswers, kDeferredPerContext, kLifecycleReplyMax>;
   using SharedPipelines = RgfxSharedPipelines<256, 8>;
+  using PipelineKey = std::array<uint8_t, SharedPipelines::kKeyBytes>;
+  static_assert(kRgfxSubmitKeyWords * sizeof(uint64_t) == SharedPipelines::kKeyBytes,
+                "a Submit's key is a pipeline key");
+
+  static PipelineKey pipeline_key(const uint8_t* at) {
+    PipelineKey key;
+    memcpy(key.data(), at, key.size());
+    return key;
+  }
 
   struct Waiter {
     Waiter(uint32_t type, uint32_t sent_type, bool seed = false, uint32_t seed_order = 0)
@@ -1005,9 +1017,11 @@ class Host {
               auto it = waiters_.find(msg.seqno);
               if (it != waiters_.end()) {
                 if (it->second.seed && msg.type == RGFX_EVT_PIPELINE_REFLECTION) {
-                  if (shared_pipelines_)
-                    shared_pipelines_->seed(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
-                                            it->second.seed_order++);
+                  if (shared_pipelines_ &&
+                      shared_pipelines_->seed(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
+                                              it->second.seed_order++) &&
+                      g_verbose)
+                    seeded_keys_.insert(pipeline_key(msg.bytes.data() + RGFX_PIPELINE_REFLECTION_KEY_OFFSET));
                   continue;
                 }
                 if (it->second.type == msg.type) {
@@ -1664,6 +1678,7 @@ class Host {
       all += "; refusal cache hits " + std::to_string(c.refusal_cache_hits);
       c.refusal_cache_hits = 0;
     }
+    all += c.pipeline_creates.take_text();
     if (!all.empty() && !asleep.empty()) all += ";";
     all += asleep;
     std::string line = format_log(
@@ -2039,10 +2054,11 @@ class Host {
         RgfxPipelineReflection kept = {};
         uint8_t shared_key[kRgfxSubmitKeyWords * sizeof(uint64_t)] = {};
         if (shared_asked) memcpy(shared_key, &in[1], sizeof shared_key);
-        bool found_shared = false;
+        bool found_shared = false, of_earlier_run = false;
         if (shared_asked && shared_pipelines_) {
           std::lock_guard<std::mutex> hold(lock_);
           found_shared = shared_pipelines_->find(shared_key, 0, obj_id, &kept);
+          of_earlier_run = found_shared && g_verbose && seeded_keys_.count(pipeline_key(shared_key));
         }
         int32_t r = kIOReturnSuccess;
         if (defer_asked || found_shared) {
@@ -2057,11 +2073,22 @@ class Host {
           }
         }
         if (!deferred && r == kIOReturnSuccess) {
+          const auto posted_at =
+              g_verbose && pipeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
           r = post({struct_in, size}, reply_type, &reply, &seqno, gone);
+          if (g_verbose && pipeline) {
+            const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - posted_at);
+            std::lock_guard<std::mutex> hold(lock_);
+            c.pipeline_creates.waited_for(static_cast<uint64_t>(waited.count()), defer_asked || found_shared);
+          }
           if (r == kIOReturnSuccess && pipeline && shared_pipelines_) {
             std::lock_guard<std::mutex> hold(lock_);
             shared_pipelines_->learn(reply.data(), static_cast<uint32_t>(reply.size()));
           }
+        } else if (deferred && g_verbose) {
+          std::lock_guard<std::mutex> hold(lock_);
+          c.pipeline_creates.at_once(shared_hit, of_earlier_run);
         }
         bool closed_since;
         {
@@ -3683,6 +3710,7 @@ class Host {
   std::map<uint64_t, Waiter> waiters_;
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
+  std::set<PipelineKey> seeded_keys_;  // -v: the keys an earlier run's answers seeded (lock_)
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
   // bytes plus insertion time, replayed with a fresh seqno and current obj_id until
   // kRefusalCacheTtl elapses (so transient refusals such as sampler-index exhaustion recover).
