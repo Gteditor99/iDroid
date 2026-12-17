@@ -392,6 +392,17 @@ and each second's frames from the compositor's swap to the window's picture (the
 and queues to its log. In the line of calls, `asleep for completions` is no load and no
 stall by itself: the process's completion thread sleeps in that call (`4/0x107`) until a
 command buffer completes, so it takes about a second of every second at any frame rate.
+`pipeline creates:` in the same line splits the process's render and compute pipeline creates.
+`at once` counts creates the host answered without waiting for the device. `known` means the
+process made an equal create earlier. `kept` means the host held an answer for the create's key,
+learnt from an earlier create of any process or, for `of an earlier run`, seeded at the host's
+start from the answers its earlier runs kept. `waited` counts creates whose thread waited for the
+device's make of the pipeline, with the milliseconds of that wait. `found no slot` counts creates
+that could have been answered at once but found every deferred slot taken. An answer given at once
+still leaves the compile to the device: the first command buffer that uses the pipeline waits for
+it on the device's lane.
+`--env REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug` logs each such lane wait
+(`a command buffer waited N ms on its lane for pipelines ...`) and each compile's time and parts.
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
 long: compare the two on a phone whose governor holds its CPUs slow.
