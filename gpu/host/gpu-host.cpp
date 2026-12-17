@@ -554,12 +554,12 @@ class Host {
     gpulink::ShmChannel* ch = nullptr;
     uint32_t seq = 0;
     uint64_t last_req_ns = 0;
-    bool last_cli_slept = false;
+    bool spin_next = false;
     for (;;) {
       gpulink::Request rq;
       uint32_t req_flags = 0;
       if (ch) {
-        if (!gpulink::shm_recv_req(ch, fd, seq, last_req_ns, last_cli_slept,
+        if (!gpulink::shm_recv_req(ch, fd, seq, last_req_ns, spin_next,
                                    peer ? &peer->gone : nullptr, peer ? &peer->fallback : nullptr,
                                    rq, req_flags))
           break;
@@ -760,7 +760,7 @@ class Host {
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       if (ch) {
         if (!gpulink::shm_send_rep(ch, fd, seq, req_flags, rp, struct_out.data(), struct_out.size(),
-                                   last_cli_slept))
+                                   spin_next))
           break;
       } else if (!send_packet(fd, rp, struct_out, pass_fd)) {
         break;

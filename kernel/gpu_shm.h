@@ -8,9 +8,8 @@
 // cache-line-separated atomic sequence doorbells (req_seq, rep_seq), a shared half-duplex
 // payload buffer, futex sleep/wake, and a bounded CPU-aware spin while frames are flowing.
 //
-// Same-CPU safety: both peers publish their last sched_getcpu() and never spin when both
-// threads are on the same CPU, avoiding priority inversion / starvation on single-core or
-// co-located scheduling.
+// Skip spinning when the last CPU samples match. Either thread may migrate,
+// so a deadline still bounds the cost when both land on the same CPU.
 //
 // Blocking waits (WaitCompletions, blocking TakeAnswers) set kShmReqSocketWake so the client
 // sleeps in recv(fd, 1 byte) with zero periodic wakeups when idle and instant EOF if the
@@ -45,9 +44,8 @@ inline constexpr uint32_t kShmSeqStep = 1u << 2;
 inline constexpr uint32_t kShmSeqMask = ~(kShmSleepBit | kShmClosedBit);
 
 inline constexpr uint32_t kShmReqSocketWake = 1u << 0;
+inline constexpr uint32_t kShmReqFrame = 1u << 1;
 
-// Bounded spin budget (<= 100 us) active only while calls arrive within kShmActiveNs
-// (frame-rate activity; idle / static screens sleep immediately in futex_wait).
 inline constexpr uint64_t kShmClientSpinNs = 100000;   // 100 us
 inline constexpr uint64_t kShmServerSpinNs = 80000;    // 80 us
 inline constexpr uint64_t kShmActiveNs = 25000000;     // 25 ms (~40+ fps)
@@ -165,20 +163,16 @@ inline void shm_unmap(ShmChannel* ch) {
 }
 
 // Client side: send one request and wait for its reply over `ch`.
-// `seq` and `last_call_ns` are per-connection state updated on each call.
-inline bool shm_call(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_call_ns,
+inline bool shm_call(ShmChannel* ch, int fd, uint32_t& seq, uint64_t frame_ns,
                      const Request& rq, const void* struct_in, bool socket_wake,
                      Reply& rp, std::vector<uint8_t>& struct_out,
                      uint64_t spin_ns = kShmClientSpinNs) {
   if (!ch || rq.struct_in_size > kStructMax) return false;
   const int32_t my_cpu = shm_cur_cpu();
   ch->cli_cpu.store(my_cpu, std::memory_order_relaxed);
-  const uint64_t now = shm_now_ns();
-  const bool active = last_call_ns != 0 && now >= last_call_ns && (now - last_call_ns) <= kShmActiveNs;
-  last_call_ns = now;
-
+  const bool active = !socket_wake && frame_ns && shm_now_ns() - frame_ns <= kShmActiveNs;
   ch->req = rq;
-  ch->req_flags = socket_wake ? kShmReqSocketWake : 0u;
+  ch->req_flags = socket_wake ? kShmReqSocketWake : (active ? kShmReqFrame : 0u);
   if (rq.struct_in_size) memcpy(ch->payload, struct_in, rq.struct_in_size);
 
   const uint32_t next = (seq + kShmSeqStep) & kShmSeqMask;
@@ -234,7 +228,7 @@ inline bool shm_call(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_call_
 // Server side: wait for the next request on `ch`.
 // Returns false on peer close, invalid request, or channel shutdown.
 inline bool shm_recv_req(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_req_ns,
-                         bool last_cli_slept, const std::atomic<bool>* peer_gone_flag,
+                         bool spin_next, const std::atomic<bool>* peer_gone_flag,
                          const std::atomic<bool>* peer_fallback_flag,
                          Request& rq, uint32_t& req_flags,
                          uint64_t spin_ns = kShmServerSpinNs) {
@@ -247,7 +241,7 @@ inline bool shm_recv_req(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_r
     const bool active = last_req_ns != 0 && now >= last_req_ns && (now - last_req_ns) <= kShmActiveNs;
     const int32_t peer_cpu = ch->cli_cpu.load(std::memory_order_relaxed);
     const bool diff_cpu = my_cpu >= 0 && peer_cpu >= 0 && my_cpu != peer_cpu;
-    if (spin_ns > 0 && active && diff_cpu && !last_cli_slept) {
+    if (spin_ns > 0 && active && diff_cpu && spin_next) {
       const uint64_t limit = now + spin_ns;
       while ((val = ch->req_seq.load(std::memory_order_acquire)) == seq) {
         if (shm_now_ns() >= limit) break;
@@ -288,7 +282,7 @@ inline bool shm_recv_req(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_r
 // Server side: publish reply for sequence `seq` and wake the client if needed.
 inline bool shm_send_rep(ShmChannel* ch, int fd, uint32_t seq, uint32_t req_flags,
                          const Reply& rp, const uint8_t* struct_out, size_t struct_out_size,
-                         bool& cli_slept) {
+                         bool& spin_next) {
   if (!ch || struct_out_size > kStructMax) return false;
   ch->rep = rp;
   if (struct_out_size) memcpy(ch->payload, struct_out, struct_out_size);
@@ -299,7 +293,7 @@ inline bool shm_send_rep(ShmChannel* ch, int fd, uint32_t seq, uint32_t req_flag
          !ch->rep_seq.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {}
   if (cur & kShmClosedBit) return false;
   const bool socket_wake = (req_flags & kShmReqSocketWake) != 0;
-  cli_slept = socket_wake || (cur & kShmSleepBit) != 0;
+  spin_next = (req_flags & kShmReqFrame) && !socket_wake && !(cur & kShmSleepBit);
   if (socket_wake) {
     const uint8_t one = 1;
     ssize_t n;

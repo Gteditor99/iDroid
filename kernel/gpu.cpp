@@ -208,12 +208,23 @@ std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 
+// Only the display thread records swaps. The separate present after a failed
+// combined swap carries the same timestamp and counts as the same frame.
+uint64_t g_previous_swap_ns = 0;
+std::atomic<uint64_t> g_active_frame_ns{0};
+
+void note_swap(uint64_t queued_ns) {
+  if (queued_ns == g_previous_swap_ns) return;
+  const bool flowing = g_previous_swap_ns && queued_ns - g_previous_swap_ns <= gpulink::kShmActiveNs;
+  g_active_frame_ns.store(flowing ? queued_ns : 0, std::memory_order_relaxed);
+  g_previous_swap_ns = queued_ns;
+}
+
 // This process's client at the host (g_lock).
 struct Conn {
   int fd = -1;
   gpulink::ShmChannel* shm = nullptr;
   uint32_t seq = 0;
-  uint64_t last_call_ns = 0;
 };
 uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
@@ -388,13 +399,14 @@ int take_connection(Conn* out, uint32_t* generation, bool require_open = false) 
     }
   }
   if (!g_client) {
+    ILOG(kFrames, "gpu link: host pid %d, %s", getpid(), shm ? "shared memory" : "socket");
     g_client = rp.client;
     g_key = rp.key;
     g_region_fd = region;
   } else if (region >= 0) {
     ::close(region);
   }
-  *out = Conn{fd, shm, 0, 0};
+  *out = Conn{fd, shm};
   g_busy.push_back(*out);
   return 0;
 }
@@ -601,8 +613,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string
       (selector == kRgfxSelWaitCompletions || (selector == kRgfxSelTakeAnswers && !in.empty() && in[0] != 0));
   const bool answered =
       conn.shm
-          ? gpulink::shm_call(conn.shm, conn.fd, conn.seq, conn.last_call_ns, rq, struct_in.data(), socket_wake, rp,
-                              struct_out)
+          ? gpulink::shm_call(conn.shm, conn.fd, conn.seq, g_active_frame_ns.load(std::memory_order_relaxed),
+                              rq, struct_in.data(), socket_wake, rp, struct_out)
           : exchange(conn.fd, rq, struct_in.data(), rp, struct_out);
   give_connection(conn, generation, answered);
   if (!answered) {
@@ -781,6 +793,8 @@ void close(uint32_t type) {
 }
 
 void reset() {
+  g_previous_swap_ns = 0;
+  g_active_frame_ns.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> hold(g_calls_lock);
     g_calls = {};
@@ -803,6 +817,8 @@ void after_fork(bool child) {
 }
 
 void reset_after_fork() {
+  g_previous_swap_ns = 0;
+  g_active_frame_ns.store(0, std::memory_order_relaxed);
   // The parent's client is the parent's: its connections are only closed here, which ends
   // nothing while the parent holds them, and its window's range is free again.
   new (&g_lock) std::mutex();
@@ -1008,6 +1024,7 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
                                  uint64_t signal_name, uint64_t signal_value) {
+  note_swap(since_ns);
   uint64_t out = 0;
   const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
                                                        wait_value, timeout_ms, signal_name, signal_value}, &out);
@@ -1022,6 +1039,7 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+  note_swap(since_ns);
   uint64_t out = 0;
   const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;

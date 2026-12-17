@@ -131,6 +131,7 @@ struct MockHost {
   std::atomic<bool> stop{false};
   std::atomic<int> shm_enabled_count{0};
   std::atomic<int> shm_calls{0};
+  std::atomic<int> frame_calls{0};
   std::atomic<int> sock_calls{0};
   std::atomic<int> active_conns{0};
   std::thread accept_thread;
@@ -234,6 +235,8 @@ struct MockHost {
         r.device_info_size = 64;
         struct_out.resize(sizeof r + 64, 0);
         memcpy(struct_out.data(), &r, sizeof r);
+      } else if (rq.op == gpulink::kPresent) {
+        rp.result = static_cast<int32_t>(0xE00002D8);  // no display, drop this connection
       } else if (rq.op == gpulink::kOpen) {
         has_client = true;
         rp.client = 1;
@@ -267,22 +270,23 @@ struct MockHost {
               }
               uint32_t seq = 0;
               uint64_t last_ns = 0;
-              bool last_cli_slept = false;
+              bool spin_next = false;
               for (;;) {
                 gpulink::Request srq{};
                 uint32_t flags = 0;
-                if (!gpulink::shm_recv_req(ch, fd, seq, last_ns, last_cli_slept,
+                if (!gpulink::shm_recv_req(ch, fd, seq, last_ns, spin_next,
                                            peer ? &peer->gone : nullptr,
                                            peer ? &peer->fallback : nullptr, srq, flags))
                   break;
                 shm_calls.fetch_add(1);
+                if (flags & gpulink::kShmReqFrame) frame_calls.fetch_add(1);
                 gpulink::Reply srp{};
                 struct_out.clear();
                 handle_method(srq, ch->payload, peer.get(), srp, struct_out, dropped);
                 if (dropped) break;
                 srp.struct_out_size = static_cast<uint32_t>(struct_out.size());
                 if (!gpulink::shm_send_rep(ch, fd, seq, flags, srp, struct_out.data(), struct_out.size(),
-                                           last_cli_slept))
+                                           spin_next))
                   break;
               }
               if (peer) {
@@ -359,6 +363,20 @@ void test_shm_end_to_end() {
   }
   expect("SHM channel was negotiated", host.shm_enabled_count.load() >= 1);
   expect("calls went over SHM, not socket", host.shm_calls.load() == 4 && host.sock_calls.load() == 0);
+
+  expect("a burst without swaps does not spin", host.frame_calls.load() == 0);
+  const auto call = [] {
+    std::vector<uint8_t> bytes;
+    return gpu::method(gpu::kBundleClient, kSelEcho, {}, {}, 0, {}, bytes) == 0;
+  };
+  const auto first = gpulink::shm_now_ns();
+  gpu::present_surface(1, nullptr, first);
+  gpu::present_surface(1, nullptr, first);
+  expect("repeating one swap does not start a frame stream", call() && host.frame_calls.load() == 0);
+  gpu::present_surface(2, nullptr, gpulink::shm_now_ns());
+  expect("two successive swaps enable the spin budget", call() && host.frame_calls.load() == 1);
+  usleep(30000);
+  expect("idle display expires the budget", call() && host.frame_calls.load() == 1);
 
   // 2. Concurrent multi-thread calls (opens a second attached SHM connection).
   std::atomic<int> bad{0};
@@ -513,14 +531,13 @@ void test_watcher_fallback() {
     }
     gpulink::Reply rp{};
     rp.out[0] = rq.in[0] + 1;
-    bool slept;
-    gpulink::shm_send_rep(ch, sp[1], seq, flags, rp, nullptr, 0, slept);
+    bool spin_next;
+    gpulink::shm_send_rep(ch, sp[1], seq, flags, rp, nullptr, 0, spin_next);
   });
   while (!(ch->req_seq.load() & gpulink::kShmSleepBit)) sched_yield();
   fallback.store(true);
   gpulink::shm_watch_failed(ch);
   uint32_t seq = 0;
-  uint64_t last_ns = 0;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kMethod;
@@ -528,7 +545,7 @@ void test_watcher_fallback() {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   expect("watcher fallback keeps the live connection usable",
-         gpulink::shm_call(ch, sp[0], seq, last_ns, rq, nullptr, false, rp, bytes) && rp.out[0] == 42);
+         gpulink::shm_call(ch, sp[0], seq, 0, rq, nullptr, false, rp, bytes) && rp.out[0] == 42);
   server.join();
   expect("peer cannot truncate the channel", ftruncate(fd, 0) == -1 && errno == EPERM);
   close(fd);
@@ -552,22 +569,21 @@ void test_same_and_diff_cpu() {
       pin_cpu(srv_cpu);
       uint32_t seq = 0;
       uint64_t last_ns = 0;
-      bool last_cli_slept = false;
+      bool spin_next = false;
       for (;;) {
         gpulink::Request rq{};
         uint32_t flags = 0;
-        if (!gpulink::shm_recv_req(ch, sp[1], seq, last_ns, last_cli_slept, nullptr, nullptr, rq, flags)) break;
+        if (!gpulink::shm_recv_req(ch, sp[1], seq, last_ns, spin_next, nullptr, nullptr, rq, flags)) break;
         gpulink::Reply rp{};
         rp.scalars_out = 1;
         rp.out[0] = rq.in[0] + 1;
-        if (!gpulink::shm_send_rep(ch, sp[1], seq, flags, rp, nullptr, 0, last_cli_slept)) break;
+        if (!gpulink::shm_send_rep(ch, sp[1], seq, flags, rp, nullptr, 0, spin_next)) break;
       }
       _exit(0);
     }
     close(sp[1]);
     pin_cpu(0);
     uint32_t seq = 0;
-    uint64_t last_ns = 0;
     std::vector<uint8_t> out_bytes;
     bool all_ok = true;
     const uint64_t t0 = gpulink::shm_now_ns();
@@ -580,7 +596,7 @@ void test_same_and_diff_cpu() {
       rq.scalars_out = 1;
       rq.in[0] = i;
       gpulink::Reply rp{};
-      if (!gpulink::shm_call(ch, sp[0], seq, last_ns, rq, nullptr, false, rp, out_bytes) ||
+      if (!gpulink::shm_call(ch, sp[0], seq, gpulink::shm_now_ns(), rq, nullptr, false, rp, out_bytes) ||
           rp.out[0] != i + 1) {
         all_ok = false;
         break;
