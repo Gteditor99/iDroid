@@ -551,18 +551,33 @@ class Host {
     auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
+    gpulink::ShmChannel* ch = nullptr;
+    uint32_t seq = 0;
+    uint64_t last_req_ns = 0;
+    bool last_cli_slept = false;
     for (;;) {
-      ssize_t n;
-      do n = recv(fd, packet.data(), packet.size(), 0);
-      while (n < 0 && errno == EINTR);
-      if (n <= 0) break;
       gpulink::Request rq;
-      if (static_cast<size_t>(n) < sizeof rq) break;
-      memcpy(&rq, packet.data(), sizeof rq);
-      if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
-          rq.scalars_out > gpulink::kScalars ||
-          sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
-        break;
+      uint32_t req_flags = 0;
+      if (ch) {
+        if (!gpulink::shm_recv_req(ch, fd, seq, last_req_ns, last_cli_slept,
+                                   peer ? &peer->gone : nullptr, peer ? &peer->fallback : nullptr,
+                                   rq, req_flags))
+          break;
+        if (rq.op != gpulink::kMethod && rq.op != gpulink::kEventExport && rq.op != gpulink::kEventImport)
+          rq.op = 0;  // unsupported on the shared channel
+        // SubmitBatch reads headers again after validation. Keep the checked bytes private.
+        if (rq.struct_in_size) memcpy(packet.data() + sizeof rq, ch->payload, rq.struct_in_size);
+      } else {
+        ssize_t n;
+        do n = recv(fd, packet.data(), packet.size(), 0);
+        while (n < 0 && errno == EINTR);
+        if (n < static_cast<ssize_t>(sizeof rq)) break;
+        memcpy(&rq, packet.data(), sizeof rq);
+        if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
+            rq.scalars_out > gpulink::kScalars ||
+            sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
+          break;
+      }
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
@@ -709,7 +724,7 @@ class Host {
             break;
           }
           int shm_fd = -1;
-          gpulink::ShmChannel* ch = gpulink::shm_create(&shm_fd);
+          ch = gpulink::shm_create(&shm_fd);
           if (!ch) {
             rp.result = kIOReturnNoMemory;
             break;
@@ -718,13 +733,13 @@ class Host {
           rp.out[0] = sizeof(gpulink::ShmChannel);
           const bool sent = send_packet(fd, rp, struct_out, shm_fd);
           close(shm_fd);
-          if (sent) {
-            std::vector<uint8_t>().swap(packet);
-            serve_shm(fd, *client, peer.get(), ch, struct_out);
+          if (!sent) goto done;
+          if (peer) {
+            std::lock_guard<std::mutex> hold(lock_);
+            conn_shm_[peer->id] = {peer.get(), ch};
+            if (peer->gone.load(std::memory_order_acquire)) gpulink::shm_close(ch);
           }
-          gpulink::shm_close(ch);
-          gpulink::shm_unmap(ch);
-          goto done;
+          continue;
         }
         case gpulink::kEventExport:
         case gpulink::kEventImport:
@@ -743,16 +758,25 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      if (ch) {
+        if (!gpulink::shm_send_rep(ch, fd, seq, req_flags, rp, struct_out.data(), struct_out.size(),
+                                   last_cli_slept))
+          break;
+      } else if (!send_packet(fd, rp, struct_out, pass_fd)) {
+        break;
+      }
     }
   done:
     if (peer) {
       {
         std::lock_guard<std::mutex> hold(lock_);
+        conn_shm_.erase(peer->id);
         conn_clients_.erase(peer->id);
       }
       peers_.remove(peer->id, fd);
     }
+    gpulink::shm_close(ch);
+    gpulink::shm_unmap(ch);
     if (client) detach(client);
     close(fd);
   }
@@ -3746,49 +3770,6 @@ class Host {
   uint32_t reclaiming_ = 0;  // detached blocks currently being zeroed off blocks_lock_
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
-  void serve_shm(int fd, Client& client, const PeerWatcher::Watch* peer,
-                 gpulink::ShmChannel* ch, std::vector<uint8_t>& struct_out) {
-    if (peer) {
-      std::lock_guard<std::mutex> hold(lock_);
-      conn_shm_[peer->id] = {peer, ch};
-      if (peer->gone.load(std::memory_order_acquire)) gpulink::shm_close(ch);
-    }
-    uint32_t seq = 0;
-    uint64_t last_req_ns = 0;
-    bool last_cli_slept = false;
-    for (;;) {
-      gpulink::Request rq = {};
-      uint32_t req_flags = 0;
-      if (!gpulink::shm_recv_req(ch, fd, seq, last_req_ns, last_cli_slept,
-                                 peer ? &peer->gone : nullptr,
-                                 peer ? &peer->fallback : nullptr, rq, req_flags))
-        break;
-      gpulink::Reply rp = {};
-      struct_out.clear();
-      switch (rq.op) {
-        case gpulink::kEventExport:
-        case gpulink::kEventImport:
-        case gpulink::kMethod:
-          rp.scalars_out = rq.scalars_out;
-          rp.result = call(client, fd, peer, rq, ch->payload, rp, struct_out);
-          if (rp.result != kIOReturnSuccess)
-            VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client.id, rq.op,
-                    rq.selector, rp.result);
-          break;
-        default:
-          rp.result = kIOReturnUnsupported;
-      }
-      rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!gpulink::shm_send_rep(ch, fd, seq, req_flags, rp, struct_out.data(), struct_out.size(),
-                                 last_cli_slept))
-        break;
-    }
-    if (peer) {
-      std::lock_guard<std::mutex> hold(lock_);
-      conn_shm_.erase(peer->id);
-    }
-  }
-
   void on_peer_gone(uint64_t watch_id) {
     std::lock_guard<std::mutex> hold(lock_);
     auto it = conn_clients_.find(watch_id);
@@ -3798,7 +3779,7 @@ class Host {
       if (sit->second.peer && sit->second.peer->gone.load(std::memory_order_acquire))
         gpulink::shm_close(sit->second.ch);
       else
-        gpulink::shm_futex_wake(&sit->second.ch->req_seq, INT_MAX);
+        gpulink::shm_watch_failed(sit->second.ch);
     }
     deferred_changed_.notify_all();
     events_changed_.notify_all();

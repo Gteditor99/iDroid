@@ -18,6 +18,7 @@
 #pragma once
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
 #include <poll.h>
@@ -107,6 +108,13 @@ inline bool shm_peer_gone(int fd) {
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
 }
 
+// A wake alone can arrive between the watcher check and FUTEX_WAIT. Change the
+// expected word too, so the server re-arms the wait with a peer-check timeout.
+inline void shm_watch_failed(ShmChannel* ch) {
+  if (ch->req_seq.fetch_and(~kShmSleepBit, std::memory_order_acq_rel) & kShmSleepBit)
+    shm_futex_wake(&ch->req_seq, 1);
+}
+
 inline void shm_close(ShmChannel* ch) {
   if (!ch) return;
   ch->req_seq.fetch_or(kShmClosedBit, std::memory_order_acq_rel);
@@ -117,9 +125,10 @@ inline void shm_close(ShmChannel* ch) {
 
 inline ShmChannel* shm_create(int* out_fd) {
   *out_fd = -1;
-  const int fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-link", MFD_CLOEXEC));
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-link", MFD_CLOEXEC | MFD_ALLOW_SEALING));
   if (fd < 0) return nullptr;
-  if (ftruncate(fd, static_cast<off_t>(sizeof(ShmChannel))) != 0) {
+  if (ftruncate(fd, static_cast<off_t>(sizeof(ShmChannel))) != 0 ||
+      fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
     ::close(fd);
     return nullptr;
   }
@@ -245,7 +254,7 @@ inline bool shm_recv_req(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_r
         shm_cpu_relax();
       }
     }
-    if (val == seq) {
+    while (val == seq) {
       uint32_t exp = seq;
       if (ch->req_seq.compare_exchange_strong(exp, seq | kShmSleepBit,
                                               std::memory_order_acq_rel, std::memory_order_acquire)) {

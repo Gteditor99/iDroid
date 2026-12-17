@@ -77,7 +77,6 @@ constexpr uint32_t kSelEcho = 5;
 constexpr uint32_t kSelTakeAnswers = 7;
 constexpr uint32_t kSelWaitCompletions = 0x107;
 constexpr uint32_t kSelHang = 0x111;
-constexpr uint32_t kSelCrash = 0x112;
 
 int g_failures = 0;
 
@@ -156,7 +155,7 @@ struct MockHost {
         if (it->second.first && it->second.first->gone.load(std::memory_order_acquire))
           gpulink::shm_close(it->second.second);
         else
-          gpulink::shm_futex_wake(&it->second.second->req_seq, INT_MAX);
+          gpulink::shm_watch_failed(it->second.second);
       }
     });
     accept_thread = std::thread([this] { accept_loop(); });
@@ -258,6 +257,7 @@ struct MockHost {
             rp.out[0] = sizeof(gpulink::ShmChannel);
             const bool sent = send_pkt(fd, rp, struct_out, shm_fd);
             close(shm_fd);
+            bool dropped = false;
             if (sent) {
               shm_enabled_count.fetch_add(1);
               if (peer) {
@@ -278,9 +278,8 @@ struct MockHost {
                 shm_calls.fetch_add(1);
                 gpulink::Reply srp{};
                 struct_out.clear();
-                bool exit_conn = false;
-                handle_method(srq, ch->payload, peer.get(), srp, struct_out, exit_conn);
-                if (exit_conn) break;
+                handle_method(srq, ch->payload, peer.get(), srp, struct_out, dropped);
+                if (dropped) break;
                 srp.struct_out_size = static_cast<uint32_t>(struct_out.size());
                 if (!gpulink::shm_send_rep(ch, fd, seq, flags, srp, struct_out.data(), struct_out.size(),
                                            last_cli_slept))
@@ -291,7 +290,7 @@ struct MockHost {
                 shm_map.erase(peer->id);
               }
             }
-            gpulink::shm_close(ch);
+            if (!dropped) gpulink::shm_close(ch);
             gpulink::shm_unmap(ch);
             goto done;
           }
@@ -486,6 +485,58 @@ void pin_cpu(int cpu) {
   sched_setaffinity(0, sizeof(mask), &mask);
 }
 
+void test_watcher_fallback() {
+  int fd = -1;
+  auto* ch = gpulink::shm_create(&fd);
+  expect("create fallback channel", ch != nullptr);
+  if (!ch) return;
+  ch->req_seq.store(gpulink::kShmSleepBit);
+  gpulink::shm_watch_failed(ch);
+  const timespec timeout{0, 10000000};
+  expect("watch failure just before FUTEX_WAIT prevents indefinite sleep",
+         gpulink::shm_futex_wait(&ch->req_seq, gpulink::kShmSleepBit, &timeout) == -1 && errno == EAGAIN);
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) != 0) {
+    expect("socketpair for watcher fallback", false);
+    close(fd);
+    gpulink::shm_unmap(ch);
+    return;
+  }
+  std::atomic<bool> gone{false}, fallback{false};
+  std::thread server([&] {
+    uint32_t seq = 0, flags = 0;
+    uint64_t last_ns = 0;
+    gpulink::Request rq{};
+    if (!gpulink::shm_recv_req(ch, sp[1], seq, last_ns, false, &gone, &fallback, rq, flags)) {
+      gpulink::shm_close(ch);
+      return;
+    }
+    gpulink::Reply rp{};
+    rp.out[0] = rq.in[0] + 1;
+    bool slept;
+    gpulink::shm_send_rep(ch, sp[1], seq, flags, rp, nullptr, 0, slept);
+  });
+  while (!(ch->req_seq.load() & gpulink::kShmSleepBit)) sched_yield();
+  fallback.store(true);
+  gpulink::shm_watch_failed(ch);
+  uint32_t seq = 0;
+  uint64_t last_ns = 0;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kMethod;
+  rq.in[0] = 41;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  expect("watcher fallback keeps the live connection usable",
+         gpulink::shm_call(ch, sp[0], seq, last_ns, rq, nullptr, false, rp, bytes) && rp.out[0] == 42);
+  server.join();
+  expect("peer cannot truncate the channel", ftruncate(fd, 0) == -1 && errno == EPERM);
+  close(fd);
+  close(sp[0]);
+  close(sp[1]);
+  gpulink::shm_unmap(ch);
+}
+
 void test_same_and_diff_cpu() {
   for (int srv_cpu : {0, 1}) {
     int sp[2];
@@ -555,6 +606,7 @@ int main() {
   run_isolated("SHM end-to-end (payloads, threads, WaitCompletions, fork, PeerWatcher)", test_shm_end_to_end);
   run_isolated("SHM host-drop abort", test_host_crash_aborts);
   run_isolated("legacy host SOCK_SEQPACKET fallback", test_legacy_socket_fallback);
+  run_isolated("watcher fallback", test_watcher_fallback);
   run_isolated("same-CPU and separate-CPU SHM round-trips", test_same_and_diff_cpu);
   printf("gpushmtest: %s (%d failures)\n", g_failures ? "FAILED" : "done", g_failures);
   return g_failures ? 1 : 0;
