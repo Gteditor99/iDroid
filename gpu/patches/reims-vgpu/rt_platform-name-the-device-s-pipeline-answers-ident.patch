@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid contributor <noreply@localhost>
+Date: Thu, 17 Dec 2026 18:04:58 +0900
+Subject: [PATCH] rt_platform: name the device's pipeline answers' identity
+
+The graphics lane keeps its answers to keyed pipeline creates in a file
+under the platform's identity (graphics/answers.rs), so a later run of
+the host answers those creates at once instead of waiting for each
+compile. GpuDevice::pipeline_answers_identity's default gives none, and
+the rt platform never named one, though the trait's and answers.rs's
+docs say the Vulkan platform does. PipelineAnswers::open then kept the
+answers in memory alone: on a Galaxy S24 FE every boot logged
+"pipeline answers: 0 from earlier runs" and no create was ever answered
+from an earlier run.
+
+Name the identity the docs describe: rt's translation profile's
+fingerprint, the translator's semantics, artifact and runtime versions,
+and the driver's vendor, device, version and pipelineCacheUUID.
+
+Validation: cargo check and clippy of reims-vgpu-vulkan --tests for
+x86_64-unknown-linux-gnu from the Mac. The new test needs a Vulkan
+device and was not run here.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid contributor <noreply@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/rt_platform/device.rs                 | 41 +++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..2fe9fce0fc7b1a2c65aa5b5596ce5fd84f33c3f0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3928,6 +3928,30 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         true
+     }
+ 
++    /// rt's translation profile's fingerprint, the translator's semantics, artifact and runtime
++    /// versions, and the driver's vendor, device, version and `pipelineCacheUUID`: what decides
++    /// rt's answer to a pipeline create of an unchanged descriptor and unchanged functions.
++    fn pipeline_answers_identity(&self) -> Option<Vec<u8>> {
++        use metal2vulkan::cache::{ARTIFACT_FORMAT_VERSION, RUNTIME_VERSION, SEMANTICS_VERSION};
++        let raw = self.rt.raw();
++        // SAFETY: as above.
++        let properties =
++            unsafe { (raw.instance).get_physical_device_properties(raw.physical_device) };
++        let mut identity = self.rt.translator().profile_fingerprint().to_vec();
++        for word in [
++            SEMANTICS_VERSION,
++            ARTIFACT_FORMAT_VERSION,
++            RUNTIME_VERSION,
++            properties.vendor_id,
++            properties.device_id,
++            properties.driver_version,
++        ] {
++            identity.extend_from_slice(&word.to_le_bytes());
++        }
++        identity.extend_from_slice(&properties.pipeline_cache_uuid);
++        Some(identity)
++    }
++
+     /// [`buffer::of_desc`]'s: nil where Metal or rt refuses it, counted, the deallocator then
+     /// dropped unrun.
+     fn new_buffer(
+@@ -5740,6 +5764,23 @@ mod tests {
+         assert_eq!(over_copies() - counted, copied, "both devices' over-copies");
+     }
+ 
++    /// The rt device names its pipeline answers' identity, the same at every ask: without one the
++    /// graphics lane keeps no answer past the device's life, and every host run waits for each
++    /// pipeline create's compile again.
++    #[test]
++    fn the_device_names_its_pipeline_answers_identity() {
++        use crate::core::platform::device::GpuDevice as _;
++        let device = RtPlatform::new()
++            .system_default_device()
++            .expect("an rt device on the GPU the test holds");
++        let identity = device.pipeline_answers_identity();
++        assert!(
++            identity.is_some(),
++            "the Vulkan platform keeps answers across runs"
++        );
++        assert_eq!(device.pipeline_answers_identity(), identity);
++    }
++
+     /// The rt platform's device on the GPU the test holds: made once and answered at every ask,
+     /// its registry ID opening it again; its answers bounded by its GPU, its texture-buffer
+     /// alignments and `maxThreadgroupMemoryLength` rt's; its queues, events and fences made; the
