@@ -843,8 +843,12 @@ class Host {
   }
 
  private:
+  // A deferred slot holds a create's answer until its process takes it: 184 bytes (the reply, its
+  // key), in a table of kDeferredAnswers that every answer, wait and take scans whole under lock_.
+  // A process's share of it costs nothing more (take's stack, 4 bytes a slot): half the table holds
+  // a boot's burst of one process's creates and leaves the other half to the rest.
   static constexpr uint32_t kDeferredAnswers = 256;
-  static constexpr uint32_t kDeferredPerContext = 64;
+  static constexpr uint32_t kDeferredPerContext = 128;
   using DeferredAnswers = RgfxDeferredAnswers<kDeferredAnswers, kDeferredPerContext, kLifecycleReplyMax>;
   using SharedPipelines = RgfxSharedPipelines<256, 8>;
   using PipelineKey = std::array<uint8_t, SharedPipelines::kKeyBytes>;
