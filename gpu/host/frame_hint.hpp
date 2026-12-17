@@ -183,6 +183,12 @@ class FrameHint {
       }
     }
     if (!session_) return;
+    if (period_ns != period_ns_) {
+      period_ns_ = period_ns;
+      say_("the frame hint: a frame every %.2f ms (%.1f Hz: iOS's beat, or the panel's where slower); "
+           "target 3/4 of it",
+           period_ns / 1e6, 1e9 / static_cast<double>(period_ns));
+    }
     const int64_t effective_target = (period_ns * 3) / 4;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
@@ -500,12 +506,12 @@ class FrameHint {
     if (!times_.empty()) {
       std::sort(times_.begin(), times_.end());
       say_("the frame hint: %zu frames in %.2f s took %.1f ms from swap to picture at the median (longest %.1f) "
-           "against %.2f ms; %zu threads",
+           "against a %.2f ms target (a %.2f ms frame); %zu threads",
            times_.size(), seconds, times_[times_.size() / 2] / 1e6, times_.back() / 1e6,
-           target_ns_ / 1e6, tids_.size());
+           target_ns_ / 1e6, period_ns_ / 1e6, tids_.size());
     } else {
-      say_("the frame hint: 0 frames drawn in %.2f s against %.2f ms; %zu threads", seconds,
-           target_ns_ / 1e6, tids_.size());
+      say_("the frame hint: 0 frames drawn in %.2f s against a %.2f ms target (a %.2f ms frame); %zu threads",
+           seconds, target_ns_ / 1e6, period_ns_ / 1e6, tids_.size());
     }
     if (timed_out_)
       say_("the frame hint: %zu presents timed out waiting for the window's draw in %.2f s",
@@ -530,6 +536,7 @@ class FrameHint {
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t target_ns_ = 0;
+  int64_t period_ns_ = 0;  // the refresh period the target was last worked out from
   int64_t since_ = 0;
   std::vector<int64_t> times_;
   size_t timed_out_ = 0;

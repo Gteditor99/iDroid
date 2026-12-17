@@ -532,6 +532,24 @@ void test_timeout_samples() {
         "a second of only timeouts logs them without a swap-to-picture sample");
 }
 
+// A 60 Hz beat: the period is said once, and the per-second line names the target as 3/4 of it.
+void test_period_line() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.now = 1000000000;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(5000000, 16666666);
+  fake.now += 500000000;
+  hint.report(5000000, 16666666);
+  fake.now += 600000000;
+  hint.report(5000000, 16666666);
+  check(logged("a frame every 16.67 ms (60.0 Hz") == 1, "the period is logged once while it holds");
+  check(logged("against a 12.50 ms target (a 16.67 ms frame)") == 1, "the summary names the target and its frame");
+  hint.report(5000000, 8333333);
+  check(logged("a frame every 8.33 ms (120.0 Hz") == 1, "a new period is logged again");
+}
+
 void test_library_threads_excluded_at_all_counts() {
   // <= 32 total threads: kLibrary workers never enter the session, and worker churn does not call setThreads.
   {
@@ -638,6 +656,7 @@ void test_concurrent_rename_during_adpf_selection() {
 int main() {
   test_frame_policy();
   test_timeout_samples();
+  test_period_line();
   test_thread_cap();
   test_placement_snapshot();
   test_cap_after_refusal();
