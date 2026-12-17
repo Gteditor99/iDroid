@@ -401,6 +401,10 @@ device's make of the pipeline, with the milliseconds of that wait. `found no slo
 that could have been answered at once but found every deferred slot taken. An answer given at once
 still leaves the compile to the device: the first command buffer that uses the pipeline waits for
 it on the device's lane.
+The host's start-up line `caches in <HOME>/.cache:` says what earlier runs left there: the
+runtime's pipeline cache blobs (`reims-vgpu-rt/pipelines-*`) and the files of kept pipeline
+answers (`reims-vgpu-pipeline-answers/`). After a run that compiled pipelines, a boot that shows
+none of either, or `0 from earlier runs` in its `pipeline answers:` line, lost them between runs.
 `--env REIMS_VGPU_LOG=warn,reims_vgpu::graphics::compile=debug` logs each such lane wait
 (`a command buffer waited N ms on its lane for pipelines ...`) and each compile's time and parts.
 `--no-frame-hint` runs the host with no performance hint session
