@@ -43,3 +43,4 @@ Export-coherence-call-wall-time-through-runtime-diag.patch
 copied-skip-rescanning-read-only-chunks-across-split.patch
 bundle-accept-the-camera-s-viewport-transform-select.patch
 rt_platform-name-the-device-s-pipeline-answers-ident.patch
+compile-kept-answers-compiles-go-last-and-a-lane-tak.patch
