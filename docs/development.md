@@ -106,7 +106,8 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 | Option | Effect |
 | --- | --- |
-| `--log trap,missing,load,vm,path,enter,caller,frames,sysprof` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited. `sysprof` reports guest call costs and swap gaps |
+| `--log trap,missing,load,vm,path,enter,caller,frames,sysprof` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited. `sysprof` reports guest call costs, swap gaps, and per-hitch blocking/slow events |
+| `--sysprof-processes NAME,...` | Comma-separated guest program basenames (or `*`) recorded in the per-thread hitch event ring when `--log sysprof` is enabled (default: `backboardd,Preferences`) |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
@@ -186,6 +187,18 @@ idle pauses. Match its `swap_ns` to `hitch_ns` in the one-second summary and
 in the 200 ms summary ending at the nearest 50 ms boundary. A late display report
 (`late=1`) only marks the gap. `dropped` counts samples that arrived late or
 could not claim a counter.
+
+For each swap gap of at least 60 ms (up to 10 dumps per minute, with at most 2
+for pauses ≥ 250 ms), `sysprof` also dumps individual blocking or slow (≥ 1 ms)
+calls from the per-thread rings of selected processes (`--sysprof-processes`,
+default `backboardd,Preferences`) covering `[gap start − 100 ms, gap end]` as
+`sysprof: EVENT ...` lines (capped at 200 longest events per hitch, sorted by
+`end_ns`, with `sysprof: LIMIT ...` when capped/wrapped and `events_dropped` on
+ring contention). Each line carries `swap_ns`, `gap_ns`, `program[pid]`, `tid`,
+`thread`, `call`, `start_ns`, `end_ns`, plus call details: Mach message ids,
+ports, wait state, and sender process/thread; `psynch`/`ulock` futex address,
+result, and definite (`grant_tid`) or unique overlapping (`possible_waker_tid`)
+waker; and `RgfxAccelerator` `WaitCompletions` (`0x107`) wake counts.
 
 Each `program[guest_pid]` line lists completed calls and total elapsed `ns`,
 including blocked time. A call belongs to the interval in which it returned,

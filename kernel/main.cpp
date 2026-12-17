@@ -54,7 +54,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path,enter,caller,frames,sysprof] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--sysprof-processes NAME,...] [--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -97,6 +97,7 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  const char* event_programs = nullptr;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
@@ -112,6 +113,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
+    else if (!strcmp(argv[i], "--sysprof-processes") && i + 1 < argc) event_programs = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -317,14 +319,15 @@ int main(int argc, char** argv) {
   install_signal_handlers();
   if (log_on(Log::kSysprof)) {
     pthread_t worker;
-    if (sysprof::init() && !create_host_thread(&worker, nullptr, sysprof::report, nullptr)) {
+    if (sysprof::init(event_programs) && !create_host_thread(&worker, nullptr, sysprof::report, nullptr)) {
       pthread_setname_np(worker, "sysprof");
       pthread_detach(worker);
       sysprof::submit = [](sysprof::Call call, uint64_t end, uint64_t elapsed) {
         if (call.kind == sysprof::Kind::Gap) {
           sysprof::record(0, 0, "", call, end, elapsed);
         } else if (ThreadHost* th = current_thread()) {
-          sysprof::record(proc::self_pid(), th->host_tid, g_exe_path, call, end, elapsed);
+          sysprof::record(proc::self_pid(), th->host_tid, g_exe_path, call, end, elapsed,
+                          th->thread_name[0] ? th->thread_name : nullptr);
         }
       };
     } else {

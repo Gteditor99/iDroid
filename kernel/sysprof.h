@@ -9,11 +9,36 @@ namespace idroid::sysprof {
 
 enum class Kind { Bsd, Mach, Platform, Fault, NestedFault, Send, Method, IoTrap, Gap };
 
+struct Message {
+  uint32_t send_id, remote, local, receive, recv_id, member, reply, result;
+  int send_dest, sender_pid, sender_tid;
+  bool send, recv, waited, delivered;
+};
+
+struct Futex {
+  uint64_t address;
+  int result;  // negative errno, zero on wake from wait, positive number woken
+  bool wake;
+  int grant_tid;
+};
+
+struct Completions {
+  uint64_t before, after;
+  int result;
+};
+
+union Detail {
+  Message message;
+  Futex futex;
+  Completions completions;
+};
+
 struct Call {
   Kind kind;
   uint32_t number;
   int destination = 0;  // guest pid for IPC, negative kernel object kind for MIG
   const char* service = nullptr;
+  const Detail* detail = nullptr;
 };
 
 inline uint64_t now_ns() {
@@ -42,8 +67,9 @@ inline void swap(uint64_t previous, uint64_t queued) {
     submit({Kind::Gap, 0}, queued, queued - previous);
 }
 
-bool init();
-void record(int pid, int tid, const char* path, Call call, uint64_t end, uint64_t elapsed);
+bool init(const char* programs = nullptr);
+void record(int pid, int tid, const char* path, Call call, uint64_t end, uint64_t elapsed,
+            const char* thread = nullptr);
 void flush(uint64_t end);
 void* report(void*);
 
