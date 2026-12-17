@@ -98,6 +98,7 @@
 #include "RgfxUserClientABI.hpp"
 
 #include "gpu_link.h"
+#include "gpu_shm.h"
 
 #include "cache_census.hpp"
 #include "display_out.hpp"
@@ -702,6 +703,29 @@ class Host {
         case gpulink::kSurfaceGone:
           rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
           break;
+        case gpulink::kEnableShm: {
+          if (!client) {
+            rp.result = kIOReturnNotOpen;
+            break;
+          }
+          int shm_fd = -1;
+          gpulink::ShmChannel* ch = gpulink::shm_create(&shm_fd);
+          if (!ch) {
+            rp.result = kIOReturnNoMemory;
+            break;
+          }
+          rp.scalars_out = 1;
+          rp.out[0] = sizeof(gpulink::ShmChannel);
+          const bool sent = send_packet(fd, rp, struct_out, shm_fd);
+          close(shm_fd);
+          if (sent) {
+            std::vector<uint8_t>().swap(packet);
+            serve_shm(fd, *client, peer.get(), ch, struct_out);
+          }
+          gpulink::shm_close(ch);
+          gpulink::shm_unmap(ch);
+          goto done;
+        }
         case gpulink::kEventExport:
         case gpulink::kEventImport:
         case gpulink::kMethod:
@@ -721,6 +745,7 @@ class Host {
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       if (!send_packet(fd, rp, struct_out, pass_fd)) break;
     }
+  done:
     if (peer) {
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -3721,16 +3746,71 @@ class Host {
   uint32_t reclaiming_ = 0;  // detached blocks currently being zeroed off blocks_lock_
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
+  void serve_shm(int fd, Client& client, const PeerWatcher::Watch* peer,
+                 gpulink::ShmChannel* ch, std::vector<uint8_t>& struct_out) {
+    if (peer) {
+      std::lock_guard<std::mutex> hold(lock_);
+      conn_shm_[peer->id] = {peer, ch};
+      if (peer->gone.load(std::memory_order_acquire)) gpulink::shm_close(ch);
+    }
+    uint32_t seq = 0;
+    uint64_t last_req_ns = 0;
+    bool last_cli_slept = false;
+    for (;;) {
+      gpulink::Request rq = {};
+      uint32_t req_flags = 0;
+      if (!gpulink::shm_recv_req(ch, fd, seq, last_req_ns, last_cli_slept,
+                                 peer ? &peer->gone : nullptr,
+                                 peer ? &peer->fallback : nullptr, rq, req_flags))
+        break;
+      gpulink::Reply rp = {};
+      struct_out.clear();
+      switch (rq.op) {
+        case gpulink::kEventExport:
+        case gpulink::kEventImport:
+        case gpulink::kMethod:
+          rp.scalars_out = rq.scalars_out;
+          rp.result = call(client, fd, peer, rq, ch->payload, rp, struct_out);
+          if (rp.result != kIOReturnSuccess)
+            VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client.id, rq.op,
+                    rq.selector, rp.result);
+          break;
+        default:
+          rp.result = kIOReturnUnsupported;
+      }
+      rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
+      if (!gpulink::shm_send_rep(ch, fd, seq, req_flags, rp, struct_out.data(), struct_out.size(),
+                                 last_cli_slept))
+        break;
+    }
+    if (peer) {
+      std::lock_guard<std::mutex> hold(lock_);
+      conn_shm_.erase(peer->id);
+    }
+  }
+
   void on_peer_gone(uint64_t watch_id) {
     std::lock_guard<std::mutex> hold(lock_);
     auto it = conn_clients_.find(watch_id);
     if (it != conn_clients_.end()) it->second->wakes_changed.notify_all();
+    auto sit = conn_shm_.find(watch_id);
+    if (sit != conn_shm_.end()) {
+      if (sit->second.peer && sit->second.peer->gone.load(std::memory_order_acquire))
+        gpulink::shm_close(sit->second.ch);
+      else
+        gpulink::shm_futex_wake(&sit->second.ch->req_seq, INT_MAX);
+    }
     deferred_changed_.notify_all();
     events_changed_.notify_all();
   }
 
+  struct ShmWatch {
+    const PeerWatcher::Watch* peer = nullptr;
+    gpulink::ShmChannel* ch = nullptr;
+  };
   std::mutex lock_;  // all below, and every Client
   std::unordered_map<uint64_t, Client*> conn_clients_;  // peer watch id -> attached client
+  std::unordered_map<uint64_t, ShmWatch> conn_shm_;     // peer watch id -> active SHM channel
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::condition_variable deferred_changed_;

@@ -42,6 +42,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/sysprof.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -131,10 +132,29 @@ bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptu
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
-int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+// Echo the first and last scalar and a short, unaligned structure. Deliberately
+// leave the middle words untouched to check zero initialization in the reply.
+int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, std::string_view struct_in, uint64_t room,
+               std::span<uint64_t> out, std::vector<uint8_t>& bytes) {
+  if (in.size() > gpulink::kScalars) return -1;
+  if (!in.empty() && !out.empty()) {
+    out.front() = in.front();
+    out.back() = in.back();
+  }
+  if (!struct_in.empty() && room >= struct_in.size()) {
+    bytes.assign(struct_in.begin(), struct_in.end());
+  } else if (room >= 3) {
+    bytes = {1, 2, 3};
+  }
+  return 0;
+}
 uint64_t event_port_open() { return 0; }
-int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
+int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std::span<uint64_t> out) {
+  if (in.size() != 3 || out.size() != 2) return -1;
+  out[0] = name;
+  out[1] = in[2];
+  return 0;
+}
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t name, uint64_t value) {
   if (!g_swap_track_presents) return;
@@ -642,6 +662,74 @@ static void* alloc_guest_ool(size_t size) {
     munmap(p, size);
   }
   return nullptr;
+}
+
+// Run in a child before the parent loads its GPU-less registry.
+static void test_gpu_methods() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+  put32(type, gpu::kBundleClient);
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const auto conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open GPU client", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto check = [](const char* label, const mig::ReplySpec& reply, const std::string& want) {
+    expect(label, !reply.ret && std::string(reply.payload.begin(), reply.payload.end()) == want, 1);
+  };
+  check("no GPU scalars", call_method(conn, 0, {}, nullptr, 0, 0), std::string(16, 0));
+  std::vector<uint64_t> words(16);
+  words.front() = 0x123456789abcdef0ull;
+  words.back() = 0xfedcba9876543210ull;
+  std::string want;
+  putInband(want, "\1\2\3", 3);
+  put32(want, 16);
+  for (auto v : words) put64(want, v);
+  put64(want, 0);
+  check("GPU reply padding and scalar limit", call_method(conn, 0, words, nullptr, 0, 4096, 17), want);
+  // Verify inline struct input is forwarded intact via string_view without copy.
+  const char payload[] = "hello-gpu";
+  want.clear();
+  putInband(want, payload, sizeof(payload) - 1);
+  put32(want, 0);
+  put64(want, 0);
+  check("GPU inline struct_in view",
+        call_method(conn, 5, {}, payload, sizeof(payload) - 1, 64, 0), want);
+  auto* dst = static_cast<char*>(alloc_guest_ool(4));
+  expect("guest memory for GPU reply", dst != nullptr, 1);
+  if (dst) {
+    dst[3] = 4;
+    std::string ool(8, 0);
+    put64(ool, 3);
+    check("async GPU reply out of line",
+          call_method(conn, 0, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(dst), 4, true), ool);
+    expect("only the GPU result is written", memcmp(dst, "\1\2\3\4", 4), 0);
+    munmap(dst, 4);
+  }
+  words.push_back(1);
+  expect("oversized GPU input reaches method intact", call_method(conn, 0, words, nullptr, 0, 0).ret, -1);
+
+  want.clear();
+  put32(want, 0);
+  put32(want, 2);
+  put64(want, 7);
+  put64(want, 42);
+  put64(want, 0);
+  check("GPU event scalars", call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2), want);
+
+  // Verify sysprof::Scope still counts GPU methods and event port calls on the fast path.
+  static int prof_gpu = 0, prof_event = 0;
+  prof_gpu = prof_event = 0;
+  sysprof::submit = [](sysprof::Call call, uint64_t, uint64_t) {
+    if (call.kind != sysprof::Kind::Method || !call.service) return;
+    if (call.number == 5 && strcmp(call.service, "RgfxAccelerator") == 0) ++prof_gpu;
+    if (call.number == 11 && strcmp(call.service, "GPUEvent") == 0) ++prof_event;
+  };
+  call_method(conn, 5, {}, payload, sizeof(payload) - 1, 64, 0);
+  call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2);
+  sysprof::submit = nullptr;
+  expect("sysprof counts GPU io_connect_method fast path", prof_gpu, 1);
+  expect("sysprof counts GPU event port fast path", prof_event, 1);
 }
 
 template <typename Fn>
@@ -1369,6 +1457,18 @@ int main() {
   iokit::init_panel_power();
   path::set_root(root);
 
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = true;
+      test_gpu_methods();
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("GPU method replies", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.
   std::string cameraClass;
