@@ -289,7 +289,7 @@ index 62b419300ff0bccd345dcf3c130eb4768b725715..361513ed9fe42eede69e8c04b75d12cd
 +    assert_eq!(closed.spans[0].orders, [0; 4]);
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..e33e75771ba9592a3941546ad483fd6c8303cc61 100644
+index e5a3b1785086c4b5e555802b652a57532177446b..120fb8e8bfdcfaaa80a90be288d3570db98fa570 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -153,6 +153,7 @@ use crate::pass::{
@@ -300,7 +300,7 @@ index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..e33e75771ba9592a3941546ad483fd6c
  use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
  use crate::record::{memory_barrier, Reach};
  use crate::render::{
-@@ -3326,9 +3327,18 @@ impl RenderCommandEncoder {
+@@ -3325,9 +3326,18 @@ impl RenderCommandEncoder {
          building.count(Metric::OtherBarriers);
          building.count(Metric::InPassBarriers);
          self.pixel_owed = false;
@@ -319,7 +319,7 @@ index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..e33e75771ba9592a3941546ad483fd6c
      /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
      /// mark pending writes stale in case a fetched attachment uses a shadow.
      ///
-@@ -3360,8 +3370,10 @@ impl RenderCommandEncoder {
+@@ -3359,8 +3369,10 @@ impl RenderCommandEncoder {
              if let Some(building) = self.building.as_mut() {
                  building.count(Metric::FetchRestartsSkipped);
              }
@@ -330,7 +330,7 @@ index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..e33e75771ba9592a3941546ad483fd6c
          self.ordered()
      }
  
-@@ -4564,6 +4576,7 @@ impl RenderCommandEncoder {
+@@ -4563,6 +4575,7 @@ impl RenderCommandEncoder {
          .map(|vertices| vertices / 3);
          if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
              self.order_fetch_split(fetch_split_tail)?;

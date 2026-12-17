@@ -81,7 +81,7 @@ index a449d58713828c4621936e74268aace2a7996a57..1bd1576275b4766c5a435c8135593718
      /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
      /// stage and past the state's on this device, which the stage's Vulkan limits hold
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..3c13188ef792919fe7745b34d69139f7bc09863d 100644
+index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..113a5e065efab30dea3a0c449e9eb1c62095474a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -290,6 +290,15 @@ pub(crate) struct Core {
@@ -100,7 +100,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..3c13188ef792919fe7745b34d69139f7
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1190,6 +1199,7 @@ impl Device {
+@@ -1196,6 +1205,7 @@ impl Device {
          let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let adreno_two_subpasses = qualcomm;
          let rebinds_arrays = qualcomm;
@@ -108,7 +108,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..3c13188ef792919fe7745b34d69139f7
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
-@@ -1258,6 +1268,7 @@ impl Device {
+@@ -1264,6 +1274,7 @@ impl Device {
              unified_memory,
              adreno_two_subpasses,
              rebinds_arrays,
@@ -117,7 +117,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..3c13188ef792919fe7745b34d69139f7
              ticks,
              calibrated,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e33e75771ba9592a3941546ad483fd6c8303cc61..328316169044b5281424ce4d8349acd01a9d7cf7 100644
+index 120fb8e8bfdcfaaa80a90be288d3570db98fa570..ab44bafb22f4d2e11a108debb1e376259c65e02f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1101,7 +1101,8 @@ pub struct RenderCommandEncoder {
@@ -130,7 +130,7 @@ index e33e75771ba9592a3941546ad483fd6c8303cc61..328316169044b5281424ce4d8349acd0
      fetch_tail: bool,
      /// A draw was recorded in the current rendering instance: since the pass began, or since the
      /// last interrupt began it again.
-@@ -3354,18 +3355,25 @@ impl RenderCommandEncoder {
+@@ -3353,18 +3354,25 @@ impl RenderCommandEncoder {
      /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
      /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
      /// many instances as its clip leaves, and where that is one the path went missing.
@@ -163,7 +163,7 @@ index e33e75771ba9592a3941546ad483fd6c8303cc61..328316169044b5281424ce4d8349acd0
              self.pixel_owed = true;
              if let Some(building) = self.building.as_mut() {
                  building.count(Metric::FetchRestartsSkipped);
-@@ -4512,8 +4520,9 @@ impl RenderCommandEncoder {
+@@ -4511,8 +4519,9 @@ impl RenderCommandEncoder {
          // Without rasterization ordering, preserve the order of framebuffer fetches, and of the
          // blends the shader computes over them, by issuing one instance, and of a list one
          // triangle, at a time so the in-pass barrier can order their reads.
@@ -175,7 +175,7 @@ index e33e75771ba9592a3941546ad483fd6c8303cc61..328316169044b5281424ce4d8349acd0
          // Skip draws whose shaders can observe the split or whose results prevent it.
          if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
              self.ensure_own_inputs(true)?;
-@@ -4624,7 +4633,7 @@ impl RenderCommandEncoder {
+@@ -4623,7 +4632,7 @@ impl RenderCommandEncoder {
          // A draw of nothing records nothing once it is checked, so it restarts nothing either.
          let empty = count == Some(0) || instance_count == 0;
          // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
