@@ -44,3 +44,4 @@ copied-skip-rescanning-read-only-chunks-across-split.patch
 bundle-accept-the-camera-s-viewport-transform-select.patch
 rt_platform-name-the-device-s-pipeline-answers-ident.patch
 compile-kept-answers-compiles-go-last-and-a-lane-tak.patch
+compile-a-command-buffer-s-compiles-go-first-on-ever.patch

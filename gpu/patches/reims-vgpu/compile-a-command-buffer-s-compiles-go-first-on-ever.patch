@@ -1,0 +1,797 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid contributor <noreply@localhost>
+Date: Thu, 17 Dec 2026 21:30:37 +0900
+Subject: [PATCH] compile: a command buffer's compiles go first, on every
+ thread
+
+On a Galaxy S24 FE (Xclipse 940) with 322 answers kept, opening a screen
+made backboardd create 27 kept answers' pipelines at once. A command
+buffer named 13 of them, and its lane made them one after another on
+its own thread (about 40 ms each) while two compile threads made the
+rest at nice 10 and the other two stood idle: "27 made in the
+background in 624.0 ms, 13 of them taken early by a command buffer that
+named them", and a frame of 704.7 ms from swap to picture.
+
+A command buffer that waits on its lane for pipelines still pending now
+moves the compiles of those no thread took yet to the front of the pool
+(CompilePool::run_for): any thread takes them before every compile but
+a library make, past their context's limit (every thread but one) and
+the kept answers' half, at its own priority; and the lane takes them
+too, one at a time, until a thread took each. So its pipelines compile
+side by side on the pool's four threads and the lane. A kept answer's
+compile it names that a thread already runs at nice 10 has the thread's
+own nice back: in_background now hands its work the thread it lowered
+(reims_vgpu_vulkan::os::Lowered), whose raise is a setpriority of the
+thread's id to its own nice, which its RLIMIT_NICE allowed it, done
+under the pool's lock while the compile is known to run, so no later
+compile of the thread's is raised. Compiles no command buffer waits for
+go as before.
+
+The run's line also says how many a command buffer moved ahead and the
+longest one waited for them, from naming one to its end: "..., K of
+them taken early by a command buffer that named them, M moved ahead by
+one that waited for them (its longest wait W ms); ...".
+
+Validation: cargo test -p reims-vgpu --features testkit of
+graphics::compile and graphics::answers on macOS (new tests: a command
+buffer's named compiles go first on every thread, which fails with the
+lane making them one after another as before; a kept answer's compile
+named while it runs is moved ahead; the run's line), and of
+reims-vgpu-vulkan's os tests on macOS. cargo clippy of reims-vgpu-vulkan
+--tests for x86_64-unknown-linux-gnu; its new test, a lowered thread
+raised from another mid-work, was not run (no Linux host), nor anything
+on Android or the Xclipse.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid contributor <noreply@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |  27 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |   2 +-
+ .../reims-vgpu-vulkan/src/os/linux/hints.rs   |  79 +++-
+ crates/reims-vgpu/src/graphics.rs             |   4 +-
+ crates/reims-vgpu/src/graphics/compile.rs     | 360 +++++++++++++++---
+ 5 files changed, 394 insertions(+), 78 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index a70c29261df2525d04699d40373d23081213c3a7..f17e56ecb682d703d682dae586cf0d16048b85df 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -62,10 +62,6 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
+ pub use host_os::RegionMemory;
+ #[cfg(test)]
+ pub(crate) use host_os::allocate_aliasable;
+-/// Runs work no one waits for on the calling thread at background priority, its own given back
+-/// after, on Linux (`os/linux/hints.rs`).
+-#[cfg(any(target_os = "linux", target_os = "android"))]
+-pub use host_os::in_background;
+ /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
+ /// (`os/linux/thread_times.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+@@ -78,15 +74,32 @@ pub use host_os::make_ended;
+ /// Linux (`os/linux/hints.rs`).
+ #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+ pub(crate) use host_os::own_slice;
++/// Runs work no one waits for on the calling thread at background priority, its own given back
++/// after or, by another thread, once the work is waited for after all, on Linux
++/// (`os/linux/hints.rs`).
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub use host_os::{Lowered, in_background};
+ /// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
+ /// it grants, and one off it runs with the kernel's own slice in place of one it inherited, on
+ /// Linux (`os/linux/hints.rs`, "The wake slice"); and the slice the first asks.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use host_os::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
+-/// Runs work no one waits for on the calling thread as it is: macOS and Windows are not asked.
++/// Runs work no one waits for on the calling thread as it is: macOS and Windows are not asked,
++/// and no thread is lowered.
+ #[cfg(not(any(target_os = "linux", target_os = "android")))]
+-pub fn in_background<T>(work: impl FnOnce() -> T) -> T {
+-    work()
++pub fn in_background<T>(work: impl FnOnce(Option<Lowered>) -> T) -> T {
++    work(None)
++}
++/// A thread lowered for background work: none on macOS and Windows.
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[derive(Clone, Copy, Debug)]
++pub enum Lowered {}
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++impl Lowered {
++    /// Gives the thread its own priority back: none was taken.
++    pub fn raise(self) {
++        match self {}
++    }
+ }
+ /// The calling thread, one on the guest's wake path, keeps its scheduling: macOS and Windows take
+ /// no request for a thread's CPU slice.
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 3e8b0c3d94f1423e43e3fc0e706282466b8fba8d..b4a417029004978aa8b37cf1cafa8c5219b225f7 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -31,7 +31,7 @@ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
+ pub use heap_trim::make_ended;
+ #[cfg(test)]
+ pub(crate) use hints::own_slice;
+-pub use hints::{WAKE_SLICE_NS, ask_wake_slice, in_background, keep_kernel_slice};
++pub use hints::{Lowered, WAKE_SLICE_NS, ask_wake_slice, in_background, keep_kernel_slice};
+ #[cfg(test)]
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_dma_buf};
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+index fd5e9492838239c98af137ea5364e6340e2d4da7..f0ac7ae29e23ef4c230a292a9528f9472efc3fe9 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+@@ -201,17 +201,21 @@ pub const BACKGROUND_NICE: i32 = 10;
+ 
+ /// Runs `work` on the calling thread at [`BACKGROUND_NICE`] where the thread's own nice is lower,
+ /// and gives the thread its own back after: a compile of a pipeline no process waits for
+-/// (`reims-vgpu`'s `graphics::compile`, "Kept answers' compiles"). Where the thread's
+-/// `RLIMIT_NICE` would refuse it its own back, or its nice does not read, `work` runs as the
+-/// thread is (the module doc, "What is not given"). On Linux a `setpriority` of `PRIO_PROCESS`
+-/// and 0 sets the calling thread's nice alone.
+-pub fn in_background<T>(work: impl FnOnce() -> T) -> T {
++/// (`reims-vgpu`'s `graphics::compile`, "Kept answers' compiles"). `work` is handed the thread so
++/// lowered ([`Lowered`]), which another thread gives its own nice back to where something comes to
++/// wait for the work after all. Where the thread's `RLIMIT_NICE` would refuse it its own back, or
++/// its nice does not read, `work` runs as the thread is, handed none (the module doc, "What is not
++/// given"). On Linux a `setpriority` of `PRIO_PROCESS` and 0 sets the calling thread's nice alone.
++pub fn in_background<T>(work: impl FnOnce(Option<Lowered>) -> T) -> T {
+     let Some(own) = own_nice().filter(|&own| own < BACKGROUND_NICE && nice_allowed(own)) else {
+-        return work();
++        return work(None);
+     };
+     // SAFETY: `PRIO_PROCESS` and 0 name the calling thread.
+     let lowered = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE) } == 0;
+-    let out = work();
++    let out = work(lowered.then(|| Lowered {
++        thread: thread_id(),
++        own,
++    }));
+     // SAFETY: as above.
+     if lowered && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, own) } != 0 {
+         log::warn!(
+@@ -224,6 +228,38 @@ pub fn in_background<T>(work: impl FnOnce() -> T) -> T {
+     out
+ }
+ 
++/// A thread [`in_background`] lowered to [`BACKGROUND_NICE`] for its work, and its own nice.
++#[derive(Clone, Copy, Debug)]
++pub struct Lowered {
++    thread: i32,
++    own: i32,
++}
++
++impl Lowered {
++    /// Gives the thread its own nice back before its work ends, from any thread of the process:
++    /// the work is waited for after all. The caller knows the thread still runs that work, so
++    /// that no later work of the thread's is raised; the thread sets its own nice again after
++    /// it either way. Its `RLIMIT_NICE` let it have that nice back, and a thread of the same
++    /// process may set it (`set_one_prio`'s checks are the target's limit and the caller's
++    /// user); where Linux refuses it all the same, the work goes on lowered, which is logged at
++    /// debug.
++    pub fn raise(self) {
++        let Ok(thread) = libc::id_t::try_from(self.thread) else {
++            return;
++        };
++        // SAFETY: `PRIO_PROCESS` and a thread id of the process's name that thread alone.
++        if unsafe { libc::setpriority(libc::PRIO_PROCESS, thread, self.own) } != 0 {
++            log::debug!(
++                "thread {} keeps nice {BACKGROUND_NICE} through the work waited for: its own, {}, \
++                 was refused: {}",
++                self.thread,
++                self.own,
++                std::io::Error::last_os_error()
++            );
++        }
++    }
++}
++
+ /// The calling thread's nice: the raw `getpriority` answers 20 less it, 1 to 40, and a negative
+ /// error, where libc's answers the nice, -1 among them.
+ fn own_nice() -> Option<i32> {
+@@ -722,7 +758,7 @@ mod tests {
+         std::thread::Builder::new()
+             .spawn(move || {
+                 let own = own_nice().expect("the thread's nice reads");
+-                let inside = in_background(own_nice);
++                let inside = in_background(|_| own_nice());
+                 tx.send((own, inside, own_nice(), nice_allowed(own)))
+                     .unwrap();
+             })
+@@ -732,4 +768,31 @@ mod tests {
+         let lowered = own < BACKGROUND_NICE && allowed;
+         assert_eq!(inside, Some(if lowered { BACKGROUND_NICE } else { own }));
+     }
++
++    /// Another thread gives a lowered thread its own nice back while its background work runs:
++    /// the work reads its own nice from then on, and the thread has it after
++    #[test]
++    fn a_lowered_thread_is_raised_from_another_mid_work() {
++        let (tx, rx) = mpsc::channel();
++        let (go, wait) = mpsc::channel::<()>();
++        let worker = std::thread::Builder::new()
++            .spawn(move || {
++                let own = own_nice().expect("the thread's nice reads");
++                let raised = in_background(|lowered| {
++                    tx.send(lowered).unwrap();
++                    wait.recv_timeout(WAIT).unwrap();
++                    own_nice()
++                });
++                (own, raised, own_nice())
++            })
++            .unwrap();
++        let lowered = rx.recv_timeout(WAIT).unwrap();
++        if let Some(lowered) = lowered {
++            lowered.raise();
++        }
++        go.send(()).unwrap();
++        let (own, raised, after) = worker.join().unwrap();
++        assert_eq!(raised, Some(own));
++        assert_eq!(after, Some(own));
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 427d56f1b1ce887442b939e75ed11ed1cfc94432..6cdd48c09cdd1205a0df69377454cec485e68f46 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -4944,8 +4944,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // of the lane's walks; its views then name those stored since.
+                 if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
+                     let from = compile::made_line_on().then(|| control.pool.now());
+-                    // Those no compile thread took yet it compiles itself, behind no other
+-                    // (`compile`, "Taken by a command buffer").
++                    // Those no compile thread took yet go to the front, and it compiles them too,
++                    // beside the pool's threads (`compile`, "Taken by a command buffer").
+                     decoder.waiting(|| {
+                         control.pool.run_for(&awaited);
+                         control.pending.wait_on_lane(&awaited);
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index db6a1852b3d5f9c76d67d88638ad968c9599fb8e..a192b6c22486620f0f57863c662ec2bdf8d99cfa 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -40,14 +40,25 @@
+ //! comes after the creates that took the slots, so it waits behind those running alone (21 such
+ //! creates of backboardd's waited in one second of that boot). Each run of them, from the first handed over while
+ //! none was outstanding to the last that ended, writes a line on stderr: how many it made, its
+-//! wall time, and how many command buffers took, with the device's totals ([`KeptRun`]).
++//! wall time, how many a command buffer took and how many it moved ahead, and the longest a
++//! command buffer waited for one, from naming it to its end, with the device's totals
++//! ([`KeptRun`]).
+ //!
+ //! **Taken by a command buffer.** A command buffer that waits on its lane for pipelines still
+-//! pending ([`Pending::wait_on_lane`]) first takes from the queue the compiles of those no thread
+-//! took yet, a kept answer's or another, and runs them on its lane's thread
+-//! ([`CompilePool::run_for`]), so what it draws with waits behind no other compile. On that
+-//! boot, as backboardd's creates queued for three threads in the order handed over, its frames
+-//! took up to 529 ms from swap to picture.
++//! pending ([`Pending::wait_on_lane`]) first moves the compiles of those no thread took yet, a
++//! kept answer's or another, to the front ([`CompilePool::run_for`]): any of the pool's threads
++//! takes them before every compile but a library make, past their context's limit ("A thread
++//! left to the others") and the kept answers' half, at its own priority; and the lane's thread
++//! takes them too, one at a time, until a thread took each. A kept answer's compile it names
++//! that a thread already runs in the background has the thread's own nice back
++//! ([`reims_vgpu_vulkan::os::Lowered::raise`]), under the pool's lock while the compile is known
++//! to run, so no later compile of the thread's is raised. So what it draws with waits behind no
++//! other compile, and its pipelines compile side by side. On that boot, as backboardd's creates
++//! queued for three threads in the order handed over, its frames took up to 529 ms from swap to
++//! picture; on the next, its lane making the 13 kept answers' compiles it named one after
++//! another (about 40 ms each) while two threads at nice 10 made the other 14, up to 704.7 ms. A
++//! command buffer that waits for compiles that do not end holds its lane anyway, and those it
++//! moved ahead may hold every thread of the pool's.
+ //!
+ //! **A thread left to the others.** A driver's compiler can take minutes over one kernel, or not
+ //! end, and nothing stops it on its thread. So no context takes the pool's last thread for a
+@@ -337,6 +348,21 @@ struct Queued {
+     /// When it was handed over, and how many compiles were waiting then.
+     handed: MonoTime,
+     ahead: usize,
++    /// When a command buffer that waits for it named it, which moved it to the front (the module
++    /// doc, "Taken by a command buffer").
++    named: Option<MonoTime>,
++}
++
++impl Queued {
++    /// What it counts as while it runs: a pipeline's create where a command buffer moved it to
++    /// the front, whatever its kind, else its kind.
++    fn counts_as(&self) -> CompileKind {
++        if self.named.is_some() {
++            CompileKind::Pipeline
++        } else {
++            self.of.kind
++        }
++    }
+ }
+ 
+ /// A context's waiting compiles, each kind in the order handed over.
+@@ -400,6 +426,13 @@ struct PoolState {
+     kept_running: usize,
+     kept_most: usize,
+     kept: KeptRun,
++    /// The compiles a command buffer waits for that no thread had taken, in the order named:
++    /// taken before every compile but a library make, past their context's and their kind's
++    /// limits (the module doc, "Taken by a command buffer").
++    named: VecDeque<Queued>,
++    /// Each kept answer's compile a thread runs in the background, by its pipeline: the thread
++    /// once it lowered itself, and when a command buffer named it.
++    background: HashMap<u64, Background>,
+     /// The context that owns the scanout, whose compiles go first.
+     favoured: Option<u32>,
+     /// The pool is gone (or stopped): the threads end once nothing waits.
+@@ -411,10 +444,17 @@ struct PoolState {
+     taken: Vec<u32>,
+ }
+ 
++/// A kept answer's compile running in the background ([`PoolState::background`]).
++#[derive(Default)]
++struct Background {
++    thread: Option<reims_vgpu_vulkan::os::Lowered>,
++    named: Option<MonoTime>,
++}
++
+ impl PoolState {
+     /// The compiles waiting.
+     fn waiting(&self) -> usize {
+-        self.queues.values().map(ContextQueue::len).sum()
++        self.queues.values().map(ContextQueue::len).sum::<usize>() + self.named.len()
+     }
+ 
+     /// The context whose compile of `kind` goes next (the module doc, "Turns"), `None` where none
+@@ -439,8 +479,17 @@ impl PoolState {
+         })
+     }
+ 
+-    /// Takes the next compile (the module doc, "Turns"), and counts it running.
++    /// Takes the next compile (the module doc, "Turns"), and counts it running: one a command
++    /// buffer named where no library make waits ("Taken by a command buffer").
+     fn take(&mut self) -> Option<Queued> {
++        if self.next_of(CompileKind::Library).is_none()
++            && let Some(queued) = self.named.pop_front()
++        {
++            self.count_running(queued.of.context(), queued.counts_as());
++            #[cfg(test)]
++            self.taken.push(queued.of.context());
++            return Some(queued);
++        }
+         let (kind, context) = [
+             CompileKind::Library,
+             CompileKind::Pipeline,
+@@ -464,35 +513,80 @@ impl PoolState {
+             self.turns.push_back(context);
+         }
+         self.count_running(context, kind);
++        if kind == CompileKind::Kept {
++            self.background
++                .insert(queued.of.obj_id, Background::default());
++        }
+         #[cfg(test)]
+         self.taken.push(context);
+         Some(queued)
+     }
+ 
+-    /// Takes the newest compile of pipeline `obj_id` still waiting, a create's or a kept answer's,
+-    /// for the calling thread to run (the module doc, "Taken by a command buffer"), and counts it
+-    /// running: it goes on the threads its context holds, as one a thread took.
+-    fn take_named(&mut self, obj_id: u64) -> Option<Queued> {
+-        let context = CompileOf::new(CompileKind::Pipeline, obj_id).context();
+-        let queue = self.queues.get_mut(&context)?;
+-        let (kind, at) = [CompileKind::Pipeline, CompileKind::Kept]
+-            .into_iter()
+-            .find_map(|kind| {
+-                let at = queue.of(kind).iter().rposition(|q| q.of.obj_id == obj_id)?;
+-                Some((kind, at))
+-            })?;
+-        let queued = queue.of(kind).remove(at)?;
+-        if queue.is_empty() {
+-            self.queues.remove(&context);
+-            self.turns.retain(|&c| c != context);
++    /// A command buffer waits for the pipelines `named` (the module doc, "Taken by a command
++    /// buffer"): the newest compile of each still waiting in its context's queue, a create's or
++    /// a kept answer's, goes to the back of those named, and a kept answer's running in the
++    /// background has its thread's own nice back; each named at `at`.
++    fn name(&mut self, named: &[u64], at: MonoTime) {
++        for &obj_id in named {
++            if let Some(running) = self.background.get_mut(&obj_id) {
++                if running.named.is_none() {
++                    running.named = Some(at);
++                    if let Some(thread) = running.thread {
++                        thread.raise();
++                    }
++                    self.kept.moved();
++                }
++                continue;
++            }
++            let context = CompileOf::new(CompileKind::Pipeline, obj_id).context();
++            let Some(queue) = self.queues.get_mut(&context) else {
++                continue;
++            };
++            let Some(mut queued) = [CompileKind::Pipeline, CompileKind::Kept]
++                .into_iter()
++                .find_map(|kind| {
++                    let at = queue.of(kind).iter().rposition(|q| q.of.obj_id == obj_id)?;
++                    queue.of(kind).remove(at)
++                })
++            else {
++                continue;
++            };
++            if queue.is_empty() {
++                self.queues.remove(&context);
++                self.turns.retain(|&c| c != context);
++            }
++            if queued.of.kind == CompileKind::Kept {
++                self.kept.moved();
++            }
++            queued.named = Some(at);
++            self.named.push_back(queued);
+         }
+-        self.count_running(context, kind);
+-        if kind == CompileKind::Kept {
++    }
++
++    /// Takes the first compile named ([`Self::name`]) of the pipelines `named` no thread took
++    /// yet, for the calling thread, a command buffer's that waits for them, to run (the module
++    /// doc, "Taken by a command buffer"), and counts it running.
++    fn take_named(&mut self, named: &[u64]) -> Option<Queued> {
++        let at = (self.named.iter()).position(|q| named.contains(&q.of.obj_id))?;
++        let queued = self.named.remove(at)?;
++        self.count_running(queued.of.context(), queued.counts_as());
++        if queued.of.kind == CompileKind::Kept {
+             self.kept.taken();
+         }
+         Some(queued)
+     }
+ 
++    /// The thread running kept answer `obj_id`'s compile lowered itself: raised at once where a
++    /// command buffer named it meanwhile.
++    fn lowered(&mut self, obj_id: u64, thread: reims_vgpu_vulkan::os::Lowered) {
++        if let Some(running) = self.background.get_mut(&obj_id) {
++            running.thread = Some(thread);
++            if running.named.is_some() {
++                thread.raise();
++            }
++        }
++    }
++
+     /// A compile of `kind` of `context` was taken: it runs, and holds a thread of the context's.
+     fn count_running(&mut self, context: u32, kind: CompileKind) {
+         match kind {
+@@ -531,15 +625,19 @@ impl PoolState {
+ }
+ 
+ /// The runs of the kept answers' compiles (the module doc, "Kept answers' compiles"): those handed
+-/// over and not ended; of the run since none was, when its first was handed over, how many ended
+-/// and how many a command buffer took; and the device's totals.
++/// over and not ended; of the run since none was, when its first was handed over, how many ended,
++/// how many a command buffer that waited for them moved to the front and how many it took, and
++/// the longest it waited for one; and the device's totals.
+ #[derive(Default)]
+ struct KeptRun {
+     outstanding: usize,
+     since: Option<MonoTime>,
+     made: u64,
++    moved: u64,
+     taken: u64,
++    waited: Duration,
+     made_all: u64,
++    moved_all: u64,
+     taken_all: u64,
+ }
+ 
+@@ -549,48 +647,63 @@ impl KeptRun {
+         if self.outstanding == 0 {
+             self.since = Some(at);
+             self.made = 0;
++            self.moved = 0;
+             self.taken = 0;
++            self.waited = Duration::ZERO;
+         }
+         self.outstanding += 1;
+     }
+ 
++    /// A command buffer that waits for one named it: moved to the front, or its thread given
++    /// its own nice back.
++    fn moved(&mut self) {
++        self.moved += 1;
++        self.moved_all += 1;
++    }
++
+     /// One a command buffer took ended or will.
+     fn taken(&mut self) {
+         self.taken += 1;
+         self.taken_all += 1;
+     }
+ 
+-    /// One ended at `at`: the run's line ([`kept_run_line`]) where it was the run's last.
+-    fn ended(&mut self, at: MonoTime) -> Option<String> {
++    /// One ended at `at`, `waited` after a command buffer named it where one did: the run's line
++    /// ([`kept_run_line`]) where it was the run's last.
++    fn ended(&mut self, at: MonoTime, waited: Option<Duration>) -> Option<String> {
+         self.outstanding = self.outstanding.saturating_sub(1);
+         self.made += 1;
+         self.made_all += 1;
++        self.waited = self.waited.max(waited.unwrap_or_default());
+         if self.outstanding > 0 {
+             return None;
+         }
+         let since = self.since.take()?;
+         Some(kept_run_line(
+-            self.made,
++            (self.made, self.moved, self.taken),
+             at.saturating_duration_since(since),
+-            self.taken,
+-            (self.made_all, self.taken_all),
++            self.waited,
++            (self.made_all, self.moved_all, self.taken_all),
+         ))
+     }
+ }
+ 
+ /// The line of a run of kept answers' compiles that ended ([`KeptRun`]): how many it made, its
+-/// wall time, how many of them a command buffer took, and the device's totals of both.
++/// wall time, how many of them a command buffer took, how many a command buffer moved to the
++/// front and the longest it waited for one, and the device's totals.
+ fn kept_run_line(
+-    made: u64,
++    (made, moved, taken): (u64, u64, u64),
+     took: Duration,
+-    taken: u64,
+-    (made_all, taken_all): (u64, u64),
++    waited: Duration,
++    (made_all, moved_all, taken_all): (u64, u64, u64),
+ ) -> String {
++    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+     format!(
+         "reims-vgpu: pipelines of earlier runs' answers: {made} made in the background in {:.1} \
+-         ms, {taken} of them taken early by a command buffer that named them; {made_all} made, \
+-         {taken_all} taken early, since the device began\n",
+-        took.as_secs_f64() * 1e3
++         ms, {taken} of them taken early by a command buffer that named them, {moved} moved ahead \
++         by one that waited for them (its longest wait {:.1} ms); {made_all} made, {taken_all} \
++         taken early, {moved_all} moved ahead, since the device began\n",
++        ms(took),
++        ms(waited)
+     )
+ }
+ 
+@@ -693,7 +806,7 @@ impl CompilePool {
+                         let Some(_making) = exit_gate::making() else {
+                             exit_gate::stay()
+                         };
+-                        let background = queued.of.kind == CompileKind::Kept;
++                        let background = queued.counts_as() == CompileKind::Kept;
+                         run(&shared, queued, background);
+                     }
+                 });
+@@ -786,6 +899,7 @@ impl CompilePool {
+             job,
+             handed,
+             ahead,
++            named: None,
+         });
+         if joins {
+             state.turns.push_back(context);
+@@ -795,16 +909,21 @@ impl CompilePool {
+         self.shared.waiting.notify_one();
+     }
+ 
+-    /// Runs on the calling thread, a command buffer's lane's, the compiles no thread took yet of
+-    /// the pipelines `named`, which it waits for (the module doc, "Taken by a command buffer"):
+-    /// each a making of the exit gate's, as on the pool's threads, and none once the exit began.
++    /// Moves to the front the compiles no thread took yet of the pipelines `named`, which the
++    /// calling thread, a command buffer's lane's, waits for, gives a kept answer's running in
++    /// the background its thread's own nice back, and runs those named on the calling thread
++    /// one at a time, beside the pool's threads, until a thread took each (the module doc,
++    /// "Taken by a command buffer"): each a making of the exit gate's, as on the pool's
++    /// threads, and none once the exit began.
+     pub(crate) fn run_for(&self, named: &[u64]) {
+         let Some(_making) = exit_gate::making() else {
+             return;
+         };
+-        for &obj_id in named {
+-            let Some(queued) = self.shared.state.lock().take_named(obj_id) else {
+-                continue;
++        self.shared.state.lock().name(named, (self.shared.now)());
++        self.shared.waiting.notify_all();
++        loop {
++            let Some(queued) = self.shared.state.lock().take_named(named) else {
++                break;
+             };
+             run(&self.shared, queued, false);
+         }
+@@ -939,12 +1058,14 @@ fn in_flight_text(of: CompileOf, what: &str) -> String {
+ /// parts (the module docs, "A make's parts"), hands its run time to the OS layer (the module
+ /// docs, "After a heavy make"), and writes the line of a run of kept answers' compiles it ends.
+ fn run(shared: &Shared, queued: Queued, background: bool) {
++    let counts_as = queued.counts_as();
+     let Queued {
+         of,
+         what,
+         job,
+         handed,
+         ahead,
++        named,
+     } = queued;
+     let started = (shared.now)();
+     let ms = |d: Duration| d.as_secs_f64() * 1e3;
+@@ -964,7 +1085,12 @@ fn run(shared: &Shared, queued: Queued, background: bool) {
+     trace::event("cmpstart", &[of.obj_id]);
+     let in_flight = InFlight::set(&text);
+     let made = if background {
+-        reims_vgpu_vulkan::os::in_background(job)
++        reims_vgpu_vulkan::os::in_background(|lowered| {
++            if let Some(lowered) = lowered {
++                shared.state.lock().lowered(of.obj_id, lowered);
++            }
++            job()
++        })
+     } else {
+         job()
+     };
+@@ -993,9 +1119,15 @@ fn run(shared: &Shared, queued: Queued, background: bool) {
+     );
+     let kept_run = {
+         let mut state = shared.state.lock();
+-        state.ended(of.context(), of.kind);
++        state.ended(of.context(), counts_as);
++        let named = if background {
++            (state.background.remove(&of.obj_id)).and_then(|running| running.named)
++        } else {
++            named
++        };
++        let waited = named.map(|at| ended.saturating_duration_since(at));
+         (of.kind == CompileKind::Kept)
+-            .then(|| state.kept.ended(ended))
++            .then(|| state.kept.ended(ended, waited))
+             .flatten()
+     };
+     if let Some(line) = kept_run {
+@@ -2080,32 +2212,140 @@ mod tests {
+         pool.wait_idle();
+     }
+ 
+-    /// A run of kept answers' compiles says what it made once its last ends, and the next run
+-    /// counts from none, the device's totals going on
++    /// A run of kept answers' compiles says what it made once its last ends, what command buffers
++    /// took and moved ahead and the longest they waited, and the next run counts from none, the
++    /// device's totals going on
+     #[test]
+     fn a_run_of_kept_answers_compiles_says_what_it_made_as_it_ends() {
+         let at = MonoTime::from_nanos;
+         let mut run = KeptRun::default();
+         run.handed(at(0));
+         run.handed(at(1_000_000));
++        run.handed(at(1_000_000));
++        run.moved();
++        run.moved();
+         run.taken();
+-        assert_eq!(run.ended(at(2_000_000)), None);
+         assert_eq!(
+-            run.ended(at(250_000_000)).as_deref(),
++            run.ended(at(2_000_000), Some(Duration::from_millis(40))),
++            None
++        );
++        assert_eq!(
++            run.ended(at(3_000_000), Some(Duration::from_millis(30))),
++            None
++        );
++        assert_eq!(
++            run.ended(at(250_000_000), None).as_deref(),
+             Some(
+-                "reims-vgpu: pipelines of earlier runs' answers: 2 made in the background in \
+-                 250.0 ms, 1 of them taken early by a command buffer that named them; 2 made, 1 \
+-                 taken early, since the device began\n"
++                "reims-vgpu: pipelines of earlier runs' answers: 3 made in the background in \
++                 250.0 ms, 1 of them taken early by a command buffer that named them, 2 moved \
++                 ahead by one that waited for them (its longest wait 40.0 ms); 3 made, 1 taken \
++                 early, 2 moved ahead, since the device began\n"
+             )
+         );
+         run.handed(at(1_000_000_000));
+         assert_eq!(
+-            run.ended(at(1_010_000_000)).as_deref(),
++            run.ended(at(1_010_000_000), None).as_deref(),
+             Some(
+                 "reims-vgpu: pipelines of earlier runs' answers: 1 made in the background in \
+-                 10.0 ms, 0 of them taken early by a command buffer that named them; 3 made, 1 \
+-                 taken early, since the device began\n"
++                 10.0 ms, 0 of them taken early by a command buffer that named them, 0 moved \
++                 ahead by one that waited for them (its longest wait 0.0 ms); 4 made, 1 taken \
++                 early, 2 moved ahead, since the device began\n"
+             )
+         );
+     }
++
++    /// A kept answer's compile named records when it ran on the thread that ran it
++    fn named_compile(pool: &CompilePool, starts: &Starts, gate: &Arc<Gate>, n: u64) {
++        let (starts, gate) = (Arc::clone(starts), Arc::clone(gate));
++        let job: CompileJob = Box::new(move || {
++            let thread = std::thread::current();
++            let on = thread.name().unwrap_or_default();
++            starts
++                .lock()
++                .push(format!("{n} {}", on.trim_start_matches(THREAD_PREFIX)));
++            gate.pass();
++        });
++        let of = CompileOf::new(CompileKind::Kept, obj(1, n));
++        assert!(pool.submit(of, job).is_ok());
++    }
++
++    /// The compiles a command buffer waits for go to the front, past their context's and their
++    /// kind's limits, and the command buffer's thread takes them one at a time beside the pool's
++    /// (the module doc, "Taken by a command buffer"): of four threads, two run context 1's first
++    /// kept answers' compiles, as many as kept ones may hold; a lane names four others, and the
++    /// two idle threads take two of them, the lane a third, while the fourth waits for whichever
++    /// is free first. Before, the lane made all four one after another, the two threads idle
++    #[test]
++    fn a_command_buffer_s_named_compiles_go_first_on_every_thread() {
++        let pool = Arc::new(pool(4));
++        let starts = Starts::default();
++        let gate = Arc::new(Gate::default());
++        gate.set(false);
++        let _open = OpensOnDrop(Arc::clone(&gate));
++        for n in 1..=2 {
++            named_compile(&pool, &starts, &gate, n);
++        }
++        assert_eq!(started(&starts, 2).len(), 2);
++        for n in 3..=6 {
++            named_compile(&pool, &starts, &gate, n);
++        }
++        std::thread::sleep(Duration::from_millis(50));
++        assert_eq!(
++            pool.taken(),
++            [1, 1],
++            "a third kept answer's compile took a thread"
++        );
++        let lane = {
++            let pool = Arc::clone(&pool);
++            std::thread::Builder::new()
++                .name("lane".to_owned())
++                .spawn(move || pool.run_for(&[obj(1, 3), obj(1, 4), obj(1, 5), obj(1, 6)]))
++                .unwrap()
++        };
++        let now = started(&starts, 5);
++        assert_eq!(
++            took(&pool, 4),
++            [1, 1, 1, 1],
++            "the idle threads took none named"
++        );
++        std::thread::sleep(Duration::from_millis(50));
++        assert_eq!(
++            *starts.lock(),
++            now,
++            "a fourth named one began with every thread busy"
++        );
++        let on_lane = |starts: &[String]| starts.iter().filter(|s| s.ends_with(" lane")).count();
++        assert_eq!(on_lane(&now), 1, "{now:?}");
++        gate.set(true);
++        lane.join().unwrap();
++        pool.wait_idle();
++        let all = starts.lock().clone();
++        assert_eq!(all.len(), 6);
++        assert!(on_lane(&all) <= 2, "{all:?}");
++        let state = pool.shared.state.lock();
++        assert_eq!((state.kept.moved_all, state.kept.made_all), (4, 6));
++        assert_eq!(state.kept.taken_all, on_lane(&all) as u64);
++    }
++
++    /// A kept answer's compile a command buffer names while it runs in the background counts as
++    /// moved ahead, its wait from then until it ends the run's longest
++    #[test]
++    fn a_kept_answer_s_compile_named_while_it_runs_is_moved_ahead() {
++        let pool = pool(2);
++        let starts = Starts::default();
++        let gate = Arc::new(Gate::default());
++        gate.set(false);
++        let _open = OpensOnDrop(Arc::clone(&gate));
++        named_compile(&pool, &starts, &gate, 1);
++        started(&starts, 1);
++        pool.run_for(&[obj(1, 1)]);
++        assert_eq!(pool.shared.state.lock().kept.moved_all, 1);
++        std::thread::sleep(Duration::from_millis(30));
++        gate.set(true);
++        pool.wait_idle();
++        let state = pool.shared.state.lock();
++        assert_eq!((state.kept.moved_all, state.kept.taken_all), (1, 0));
++        assert!(state.kept.waited >= Duration::from_millis(30));
++        assert!(state.background.is_empty());
++    }
+ }

@@ -400,14 +400,18 @@ start from the answers its earlier runs kept. `waited` counts creates whose thre
 device's make of the pipeline, with the milliseconds of that wait. `found no slot` counts creates
 that could have been answered at once but found every deferred slot taken. An answer given at once
 still leaves the compile to the device: the first command buffer that uses the pipeline waits for
-it on the device's lane. Such a command buffer compiles on its lane's thread those it waits for that
-no compile thread took yet. The compiles of `of an earlier run` creates go after every other, a
-process's newest first (a create that found no slot comes after those that took the slots), on
-half the compile threads at most, at nice 10. Each run of them ends with the line
-`reims-vgpu: pipelines of earlier runs' answers: N made in the background in T ms, K of them taken
-early by a command buffer that named them`, with the totals since the device began. A boot's first
-such line says how long its creates of an earlier run kept the compile threads busy, and K how many
-of those a frame needed before a thread reached it.
+it on the device's lane. Such a command buffer moves those it waits for that no compile thread took
+yet to the front, for every compile thread at its own priority, and compiles them on its lane's
+thread too, one at a time; one already compiling at nice 10 gets its thread's own nice back. The
+compiles of `of an earlier run` creates go after every other, a process's newest first (a create
+that found no slot comes after those that took the slots), on half the compile threads at most, at
+nice 10. Each run of them ends with the line `reims-vgpu: pipelines of earlier runs' answers: N
+made in the background in T ms, K of them taken early by a command buffer that named them, M moved
+ahead by one that waited for them (its longest wait W ms)`, with the totals since the device began.
+A boot's first such line says how long its creates of an earlier run kept the compile threads busy;
+M says how many of those a frame needed before a thread reached them, K how many of those M its
+lane compiled itself, and W the longest a command buffer waited for one of them, from naming it to
+its end.
 The host's start-up line `caches in <HOME>/.cache:` says what earlier runs left there: the
 runtime's pipeline cache blobs (`reims-vgpu-rt/pipelines-*`) and the files of kept pipeline
 answers (`reims-vgpu-pipeline-answers/`). After a run that compiled pipelines, a boot that shows
