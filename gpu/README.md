@@ -404,8 +404,13 @@ leaves the per-pass durations available from their own query pairs. A missing pa
 shows `?` for that interval. Each colour lists its slot, texture index, format, storage,
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
-(slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
+(slots 1 and 2), no interruptions. Before the mask, `^` counts what ordered the encoder's
+draws after earlier ones, each letter followed by its count and left out at zero: `B` in-pass
+barriers, `S` draws issued as one triangle or one instance of a split framebuffer-fetch draw,
+`K` restarts a fetching draw left out, `F` restarts a fetching draw made (also counted among the
+interruptions). `^B12S30F1~6@2` is 12 barriers, 30 split pieces and one fetch restart of two
+interruptions. The mask, ordering counts and interruption count apply to the whole render
+encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
 
 For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
