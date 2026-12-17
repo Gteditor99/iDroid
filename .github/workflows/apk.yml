@@ -251,11 +251,11 @@ jobs:
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
-      - name: iOS parts (xtest-ios-parts release, built on a Mac by hand)
+      - name: iOS parts (xtest-ios-parts-v010 release, built on a Mac by hand)
         if: steps.kept.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download xtest-ios-parts -R "$GITHUB_REPOSITORY" -p ios.tar -D build/ios --clobber
+        run: gh release download xtest-ios-parts-v010 -R "$GITHUB_REPOSITORY" -p ios.tar -D build/ios --clobber
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
         with:
