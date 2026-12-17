@@ -278,6 +278,7 @@ public final class MainActivity extends Activity {
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
+        PowerLog.start(this);     // battery draw, heat and CPU time, every 5 s in logcat
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
