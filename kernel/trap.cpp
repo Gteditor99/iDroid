@@ -93,8 +93,15 @@ static void call(ucontext_t* uc) {
          (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+    sysprof::Detail detail;
     sysprof::Scope profile{{sysprof::Kind::Mach, static_cast<uint32_t>(n)}};
+    if (profile.start &&
+        (n == gen::M_mach_msg_trap || n == gen::M_mach_msg_overwrite_trap || n == gen::M_mach_msg2_trap)) {
+      detail.message = {};
+      profile.call.detail = c.profile = &detail;
+    }
     uint64_t kr = mach(c, n, a);
+    if (c.profile) detail.message.result = static_cast<uint32_t>(kr);
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
@@ -116,7 +123,12 @@ static void call(ucontext_t* uc) {
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+  sysprof::Detail detail;
   sysprof::Scope profile{{sysprof::Kind::Bsd, static_cast<uint32_t>(n)}};
+  if (profile.start) {
+    detail.futex = {};
+    c.profile = &detail;
+  }
   if (__builtin_expect(n == gen::B_sigreturn, 0)) {
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
@@ -137,6 +149,7 @@ static void call(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  if (c.profile && detail.futex.address) profile.call.detail = &detail;
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

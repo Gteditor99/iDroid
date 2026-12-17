@@ -14,6 +14,7 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace sysprof { union Detail; }
 }
 
 namespace idroid::trap {
@@ -21,6 +22,7 @@ namespace idroid::trap {
 struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
+  sysprof::Detail* profile = nullptr;
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
 };
 

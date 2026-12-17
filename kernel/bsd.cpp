@@ -66,6 +66,7 @@
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "sysprof.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -1462,9 +1463,9 @@ uint32_t* cv_useq(uint64_t cv) {
   return reinterpret_cast<uint32_t*>(cv + (misalign ? 24 : 32));
 }
 
-Sys psynch_mutexdrop(uint64_t m);
+Sys psynch_mutexdrop(Ctx& c, uint64_t m, bool record_profile = true);
 
-Sys psynch_cvwait(const uint64_t* a) {
+Sys psynch_cvwait(Ctx& c, const uint64_t* a) {
   // (cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec)
   uint32_t* u = cv_useq(a[0]);
   uint32_t seen = static_cast<uint32_t>(a[2]);
@@ -1473,19 +1474,22 @@ Sys psynch_cvwait(const uint64_t* a) {
   struct timespec ts{static_cast<time_t>(sec), nsec}, *tp = (sec || nsec) ? &ts : nullptr;
   // A mutex passed in had waiters when libpthread released it: the kernel hands it on
   // (XNU's mutexdrop) before the waiter sleeps.
-  if (a[3]) psynch_mutexdrop(a[3]);
+  if (a[3]) psynch_mutexdrop(c, a[3], false);
   long r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, nullptr, 0);
+  if (c.profile) c.profile->futex = {reinterpret_cast<uint64_t>(u), r < 0 ? -errno : 0, false, 0};
   if (r != 0 && errno == ETIMEDOUT) return Sys::fail(d::ETIMEDOUT_);
   return Sys::fail(d::EINTR_);
 }
 
-Sys psynch_cvwake(uint64_t cv, bool all) {
-  syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+Sys psynch_cvwake(Ctx& c, uint64_t cv, bool all) {
+  auto* u = cv_useq(cv);
+  long r = syscall(SYS_futex, u, FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+  if (c.profile) c.profile->futex = {reinterpret_cast<uint64_t>(u), r < 0 ? -errno : static_cast<int>(r), true, 0};
   return Sys::ok(0);
 }
 
-Sys psynch_cvsignal(const uint64_t* a) {
-  if (!a[3]) return psynch_cvwake(a[0], false);
+Sys psynch_cvsignal(Ctx& c, const uint64_t* a) {
+  if (!a[3]) return psynch_cvwake(c, a[0], false);
 
   // We deliver directed signals as broadcasts. Unlike pthread_cond_broadcast,
   // pthread_cond_signal_thread_np does not advance U before entering the kernel.
@@ -1511,7 +1515,8 @@ Sys psynch_cvsignal(const uint64_t* a) {
       sched_yield();
     }
   }
-  syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+  long r = syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+  if (c.profile) c.profile->futex = {reinterpret_cast<uint64_t>(u), r < 0 ? -errno : static_cast<int>(r), true, 0};
   return Sys::ok(0);
 }
 
@@ -1523,6 +1528,7 @@ Sys psynch_cvsignal(const uint64_t* a) {
 struct MutexGrant {
   std::atomic<uint64_t> addr{0};
   std::atomic<uint32_t> grants{0};
+  std::atomic<int> last_dropper{0};
 };
 constexpr int kMutexSlots = 4096;
 MutexGrant g_mutex_grants[kMutexSlots];
@@ -1580,6 +1586,7 @@ struct RwWaiter {
   RwWaiter* next = nullptr;
   uint32_t seq = 0;
   uint32_t bits = 0;  // what its call answers
+  int granter = 0;
   std::atomic<uint32_t> granted{0};
 };
 
@@ -1644,11 +1651,12 @@ void rw_enqueue(RwQueue& q, int kind, RwWaiter* w) {
 }
 
 // The first waiter of a kind leaves with `bits`.
-void rw_wake_first(RwQueue& q, int kind, uint32_t bits) {
+void rw_wake_first(RwQueue& q, int kind, uint32_t bits, int granter) {
   RwWaiter* w = q.first[kind];
   q.first[kind] = w->next;
   --q.count[kind];
   w->bits = bits;
+  w->granter = granter;
   w->granted.store(1, std::memory_order_release);
   syscall(SYS_futex, &w->granted, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
@@ -1678,7 +1686,8 @@ bool rw_check_init(RwQueue& q, uint32_t lgen) {
 // An unlock's grants (XNU: kwq_handle_unlock). `self` is -1 for an unlock; for a locker
 // that completes a prepost it is its kind (0 reader, 1 writer) and `self_seq` its sequence
 // number, and `self_granted` says whether it is among those granted. The update bits.
-uint32_t rw_grant(RwQueue& q, uint32_t rw_wc, int self, uint32_t self_seq, bool* self_granted) {
+uint32_t rw_grant(RwQueue& q, uint32_t rw_wc, int self, uint32_t self_seq, bool* self_granted,
+                  int granter = 0, int* woken = nullptr) {
   q.last_seq = rw_wc;
   q.last_unlock_seq = rw_wc & kRwCount;
   q.overlap_guard = false;
@@ -1712,7 +1721,10 @@ uint32_t rw_grant(RwQueue& q, uint32_t rw_wc, int self, uint32_t self_seq, bool*
     bits += n << 8;
     q.next_seq = (rw_wc & kRwCount) + bits;
     if (mine && self_granted) *self_granted = true;
-    while (q.count[0] && (!present[1] || rw_lower(q.first[0]->seq, low[1]))) rw_wake_first(q, 0, bits);
+    while (q.count[0] && (!present[1] || rw_lower(q.first[0]->seq, low[1]))) {
+      rw_wake_first(q, 0, bits, granter);
+      if (woken) ++*woken;
+    }
   } else {
     // One writer.
     bits = kRwInc | kRwlK | kRwlE;
@@ -1721,14 +1733,15 @@ uint32_t rw_grant(RwQueue& q, uint32_t rw_wc, int self, uint32_t self_seq, bool*
       if (self_granted) *self_granted = true;
     } else {
       if (q.count[1] > 1 || self == 1) bits |= kRwlW;
-      rw_wake_first(q, 1, bits);
+      rw_wake_first(q, 1, bits, granter);
+      if (woken) ++*woken;
     }
     q.next_seq = (rw_wc & kRwCount) + bits;
   }
   return bits;
 }
 
-Sys psynch_rw_lock(int kind, const uint64_t* a) {
+Sys psynch_rw_lock(Ctx& c, int kind, const uint64_t* a) {
   // (rwlock, lgenval, ugenval, rw_wc, flags)
   uint32_t lgen = static_cast<uint32_t>(a[1]), rw_wc = static_cast<uint32_t>(a[3]);
   uint32_t seq = lgen & kRwCount;
@@ -1761,7 +1774,7 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
       q->prepost_lseq = 0, q->prepost_sseq = kRwsS;
       q->init_cleared = false;
       bool mine = false;
-      uint32_t bits = rw_grant(*q, sseq, kind, seq, &mine);
+      uint32_t bits = rw_grant(*q, sseq, kind, seq, &mine, c.th ? c.th->host_tid : 0);
       if (mine) {
         rw_table_unlock();
         return Sys::ok(bits);
@@ -1773,10 +1786,11 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
   rw_table_unlock();
   while (!self.granted.load(std::memory_order_acquire))
     syscall(SYS_futex, &self.granted, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+  if (c.profile) c.profile->futex = {a[0], 0, false, self.granter};
   return Sys::ok(self.bits);
 }
 
-Sys psynch_rw_unlock(const uint64_t* a) {
+Sys psynch_rw_unlock(Ctx& c, const uint64_t* a) {
   // (rwlock, lgenval, ugenval, rw_wc, flags)
   uint32_t lgen = static_cast<uint32_t>(a[1]), ugen = static_cast<uint32_t>(a[2]);
   uint32_t rw_wc = static_cast<uint32_t>(a[3]);
@@ -1791,6 +1805,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
   }
   bool init = rw_check_init(*q, lgen);
   uint32_t bits = 0;
+  int woken = 0;
   // Older than the last unlock handled: a spurious one.
   if (q->last_unlock_seq == kRwlI || !rw_lower(ugen, q->last_unlock_seq)) {
     uint32_t want = rw_diff(lgen, ugen);
@@ -1807,10 +1822,11 @@ Sys psynch_rw_unlock(const uint64_t* a) {
     } else {
       if (init) q->init_cleared = false;
       q->prepost_count = 0, q->prepost_lseq = 0, q->prepost_sseq = kRwsS;
-      bits = rw_grant(*q, rw_wc, -1, 0, nullptr);
+      bits = rw_grant(*q, rw_wc, -1, 0, nullptr, c.th ? c.th->host_tid : 0, &woken);
     }
   }
   rw_table_unlock();
+  if (c.profile && woken > 0) c.profile->futex = {a[0], woken, true, c.th ? c.th->host_tid : 0};
   return Sys::ok(bits);
 }
 
@@ -1929,6 +1945,7 @@ void reset_sync_after_fork() {
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
+    g.last_dropper.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
@@ -1950,24 +1967,33 @@ int replace_guest_slot(int from, int to, int flags) {
 
 namespace {
 
-Sys psynch_mutexwait(uint64_t m) {
+Sys psynch_mutexwait(Ctx& c, uint64_t m) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
+  bool waited = false;
   while (true) {
-    uint32_t v = g->grants.load();
+    uint32_t v = g->grants.load(std::memory_order_acquire);
     if (v > 0) {
-      if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
+      if (g->grants.compare_exchange_weak(v, v - 1, std::memory_order_acquire)) {
+        if (c.profile)
+          c.profile->futex = {m, waited ? 0 : -EAGAIN, false, g->last_dropper.load(std::memory_order_relaxed)};
+        return Sys::ok(0);
+      }
       continue;
     }
+    waited = true;
     syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
   }
 }
 
-Sys psynch_mutexdrop(uint64_t m) {
+Sys psynch_mutexdrop(Ctx& c, uint64_t m, bool record_profile) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
-  g->grants.fetch_add(1);
-  syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  if (c.profile && c.th) g->last_dropper.store(c.th->host_tid, std::memory_order_relaxed);
+  g->grants.fetch_add(1, std::memory_order_release);
+  long r = syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  if (record_profile && c.profile)
+    c.profile->futex = {m, r < 0 ? -errno : static_cast<int>(r), true, c.th ? c.th->host_tid : 0};
   return Sys::ok(0);
 }
 
@@ -1996,7 +2022,7 @@ int ulock_waiter_leave(uint64_t addr) {
   return left;
 }
 
-Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
+Sys do_ulock_wait(Ctx& c, uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
@@ -2018,6 +2044,7 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
                    static_cast<uint32_t>(value), tp, 0, 0);
   int err = r < 0 ? errno : 0;
+  if (c.profile) c.profile->futex = {addr, -err, false, 0};
   uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
   if (err == EINTR) return ulock_result(op, d::EINTR_);
@@ -2025,11 +2052,12 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   return unfair ? Sys::ok(left) : ulock_result(op, 0);  // EAGAIN: the value changed
 }
 
-Sys do_ulock_wake(uint32_t op, uint64_t addr) {
+Sys do_ulock_wake(Ctx& c, uint32_t op, uint64_t addr) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   bool all = op & 0x100;  // ULF_WAKE_ALL
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, 0, 0, 0);
+  if (c.profile) c.profile->futex = {addr, r < 0 ? -errno : static_cast<int>(r), true, 0};
   if (r < 0) return ulock_result(op, d::err(errno));
   if (r == 0) return ulock_result(op, d::ENOENT_);
   return ulock_result(op, 0);
@@ -3129,18 +3157,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
-    case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
-    case B_psynch_cvwait: return psynch_cvwait(a);
-    case B_psynch_cvsignal: return psynch_cvsignal(a);
-    case B_psynch_cvbroad: return psynch_cvwake(a[0], true);
+    case B_psynch_mutexwait: return psynch_mutexwait(c, a[0]);
+    case B_psynch_mutexdrop: return psynch_mutexdrop(c, a[0]);
+    case B_psynch_cvwait: return psynch_cvwait(c, a);
+    case B_psynch_cvsignal: return psynch_cvsignal(c, a);
+    case B_psynch_cvbroad: return psynch_cvwake(c, a[0], true);
     case B_psynch_cvclrprepost: return Sys::ok(0);
-    case B_psynch_rw_rdlock: return psynch_rw_lock(0, a);
-    case B_psynch_rw_wrlock: return psynch_rw_lock(1, a);
-    case B_psynch_rw_unlock: return psynch_rw_unlock(a);
-    case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
-    case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
-    case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_psynch_rw_rdlock: return psynch_rw_lock(c, 0, a);
+    case B_psynch_rw_wrlock: return psynch_rw_lock(c, 1, a);
+    case B_psynch_rw_unlock: return psynch_rw_unlock(c, a);
+    case B_ulock_wait: return do_ulock_wait(c, static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
+    case B_ulock_wait2: return do_ulock_wait(c, static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
+    case B_ulock_wake: return do_ulock_wake(c, static_cast<uint32_t>(a[0]), a[1]);
     case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
     case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
     case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);

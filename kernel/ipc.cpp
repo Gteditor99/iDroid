@@ -56,13 +56,14 @@ struct Desc {
 
 struct Msg {
   Msg* next;
-  uint32_t bits;
+  int32_t sender_tid;
   uint32_t id;
   uint32_t reply_port;
   uint32_t dest_send_port;  // destination port whose srights ref this message owns (0 if none)
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
   uint32_t ndesc;
   uint8_t dest_right, reply_right;
+  bool complex;
   bool starts_io_interest;  // the first descriptor owns the registration right
   Desc* descs;
   uint8_t* body;
@@ -966,7 +967,7 @@ void kill_port(uint32_t id, bool wake_self) {
       p.hook_task = -1;
       Msg* m = shm::make<Msg>();
       m->id = 69;
-      m->bits = 0x80000000u;
+      m->complex = true;
       m->dest_right = R_SEND_ONCE;
       m->ndesc = 1;
       m->descs = shm::make<Desc>(1);
@@ -1214,7 +1215,7 @@ uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }
 
 uint32_t msg_size(const Msg* m) {
   uint32_t s = 24 + m->body_len;
-  if (m->bits & 0x80000000u) {
+  if (m->complex) {
     s += 4;
     for (uint32_t i = 0; i < m->ndesc; ++i) s += desc_size(m->descs[i].type);
   }
@@ -1243,7 +1244,7 @@ struct DeallocList {
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList* deallocs = nullptr) {
   Msg* m = shm::make<Msg>();
-  m->bits = bits & 0x80000000u;
+  m->complex = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
   m->sender_uid = proc::cred().euid;
@@ -1414,7 +1415,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   meta.local_name = idx ? name_of(idx) : 0;
   meta.seqno = dp.seqno++;
   meta.context = dp.context;
-  if (m->bits & 0x80000000u) {
+  if (m->complex) {
     for (uint32_t i = 0; i < m->ndesc; ++i) {
       Desc& d = m->descs[i];
       if (d.type == 0 || d.type == 4) {
@@ -1436,12 +1437,12 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
-  uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
+  uint32_t bits = (m->complex ? 0x80000000u : 0) | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
   uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, 0, m->id};
   memcpy(out, h, 24);
   uint8_t* p = out + 24;
-  if (m->bits & 0x80000000u) {
+  if (m->complex) {
     memcpy(p, &m->ndesc, 4);
     p += 4;
     for (uint32_t i = 0; i < m->ndesc; ++i) {
@@ -1545,7 +1546,8 @@ uint32_t ready_port(uint32_t name, bool* bad) {
 }
 
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr) {
+                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
+                 sysprof::Message* message = nullptr) {
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -1648,6 +1650,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       }
     }
     if (got) {
+      if (message) {
+        message->delivered = true;
+        message->recv_id = got->id;
+        message->sender_pid = got->sender_pid;
+        message->sender_tid = got->sender_tid;
+        message->member = meta.local_name;
+        message->reply = meta.reply_name;
+      }
       finish_copyout_msg(got, meta, buf, options);
       if (meta.io_interest) {
         IpcHold h;
@@ -1666,6 +1676,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
+    if (message) message->waited = true;
     shm::wait(&waitp_ptr->seq, seq, left);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
@@ -3347,7 +3358,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   g->ports[service].srights++;
   Msg* m = shm::make<Msg>();
   m->id = msg_id;
-  m->bits = 0x80000000u;
+  m->complex = true;
   m->dest_right = R_SEND;
   m->io_notifier = key;
   m->ndesc = 1;
@@ -3405,6 +3416,14 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     sysprof::Scope send{{sysprof::Kind::Send, a.id}};
+    if (c.profile) {
+      auto& m = c.profile->message;
+      m.send = true;
+      m.send_id = a.id;
+      m.remote = a.remote;
+      m.local = a.local;
+      send.call.detail = c.profile;
+    }
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
     uint32_t remote_disp = a.bits & 0x1F;
     mig::Kobj kind = mig::Kobj::kNone;
@@ -3418,6 +3437,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
         send.call.destination = -static_cast<int>(kind);
+        if (c.profile) c.profile->message.send_dest = send.call.destination;
         kdata = g->ports[re->port].kobj_data;
         if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
           int slot = static_cast<int>(kdata);
@@ -3437,10 +3457,14 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           Msg* m;
           if (send.start) {
             int receiver = g->ports[dest_id].recv_task;
-            if (receiver >= 0 && receiver < kMaxTasks) send.call.destination = g->tasks[receiver].pid;
+            if (receiver >= 0 && receiver < kMaxTasks) {
+              send.call.destination = g->tasks[receiver].pid;
+              if (c.profile) c.profile->message.send_dest = send.call.destination;
+            }
           }
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
+            if (send.start && c.th) m->sender_tid = c.th->host_tid;
             m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
             if (right == R_SEND) m->dest_send_port = dest_id;
             enqueue(dest_id, m);
@@ -3475,7 +3499,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    auto* message = c.profile ? &c.profile->message : nullptr;
+    if (message) {
+      message->recv = true;
+      message->receive = a.rcv_name;
+    }
+    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size,
+                   nullptr, nullptr, message);
   }
   return MACH_MSG_SUCCESS;
 }

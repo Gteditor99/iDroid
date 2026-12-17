@@ -3778,6 +3778,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
+      sysprof::Detail detail;
       sysprof::Scope method{{sysprof::Kind::Method, selector}};
       if (method.start) method.call.service = event_port ? "GPUEvent" : g_nodes[conn->node].cls.c_str();
       std::vector<uint64_t> scalars = rd.scalars();
@@ -3914,6 +3915,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
                                 oscal, so);
+        if (method.start && selector == 0x107 && !scalars.empty()) {
+          detail.completions = {scalars[0], oscal.empty() ? 0 : oscal[0], r};
+          method.call.detail = &detail;
+        }
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
