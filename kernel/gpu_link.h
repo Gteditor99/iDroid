@@ -87,6 +87,13 @@ enum Op : uint32_t {
   // in[3..5] as kEventWait and in[6..7] as kEventSignal. out[0] is SwapResult.
   // An older host returns kIOReturnUnsupported before touching any event.
   kSwap = 15,
+
+  // Upgrades a client connection (after kOpen or kAttach) to a shared-memory RPC channel
+  // (kernel/gpu_shm.h): out[0] is sizeof(ShmChannel) and the memfd arrives via SCM_RIGHTS.
+  // Once enabled, every subsequent call on this connection uses the shared channel while
+  // the socket remains open for peer-death detection and blocking-wait wakeups.
+  // An older host returns kIOReturnUnsupported and the connection stays on SOCK_SEQPACKET.
+  kEnableShm = 16,
 };
 
 enum class SwapResult : uint64_t {

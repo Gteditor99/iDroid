@@ -42,6 +42,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/sysprof.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -715,6 +716,20 @@ static void test_gpu_methods() {
   put64(want, 42);
   put64(want, 0);
   check("GPU event scalars", call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2), want);
+
+  // Verify sysprof::Scope still counts GPU methods and event port calls on the fast path.
+  static int prof_gpu = 0, prof_event = 0;
+  prof_gpu = prof_event = 0;
+  sysprof::submit = [](sysprof::Call call, uint64_t, uint64_t) {
+    if (call.kind != sysprof::Kind::Method || !call.service) return;
+    if (call.number == 5 && strcmp(call.service, "RgfxAccelerator") == 0) ++prof_gpu;
+    if (call.number == 11 && strcmp(call.service, "GPUEvent") == 0) ++prof_event;
+  };
+  call_method(conn, 5, {}, payload, sizeof(payload) - 1, 64, 0);
+  call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2);
+  sysprof::submit = nullptr;
+  expect("sysprof counts GPU io_connect_method fast path", prof_gpu, 1);
+  expect("sysprof counts GPU event port fast path", prof_event, 1);
 }
 
 template <typename Fn>

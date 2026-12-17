@@ -22,6 +22,7 @@
 
 #include "fileport.h"
 #include "gpu_link.h"
+#include "gpu_shm.h"
 #include "iosurface.h"
 #include "log.h"
 #include "memobj.h"
@@ -59,6 +60,7 @@ constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
 constexpr uint32_t kRgfxSelFeatures = 3;
+constexpr uint32_t kRgfxSelTakeAnswers = 7;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
@@ -207,10 +209,16 @@ int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 
 // This process's client at the host (g_lock).
+struct Conn {
+  int fd = -1;
+  gpulink::ShmChannel* shm = nullptr;
+  uint32_t seq = 0;
+  uint64_t last_call_ns = 0;
+};
 uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
-std::vector<int> g_idle, g_busy;  // its connections
-uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
+std::vector<Conn> g_idle, g_busy;  // its connections
+uint32_t g_generation = 0;         // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
@@ -322,16 +330,16 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 }
 
 // A connection of this process's client for one call, the client opened at the first.
-// When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
-int take_connection(uint32_t* generation, bool require_open = false) {
+// Returns 0 on success (`out` filled), -2 if require_open and g_opens == 0, -1 on dial/open failure.
+int take_connection(Conn* out, uint32_t* generation, bool require_open = false) {
   std::lock_guard<std::mutex> hold(g_lock);
   if (require_open && g_opens == 0) return -2;
   *generation = g_generation;
   if (!g_idle.empty()) {
-    int fd = g_idle.back();
+    *out = g_idle.back();
     g_idle.pop_back();
-    g_busy.push_back(fd);
-    return fd;
+    g_busy.push_back(*out);
+    return 0;
   }
   int fd = dial();
   if (fd < 0) {
@@ -351,6 +359,34 @@ int take_connection(uint32_t* generation, bool require_open = false) {
     ::close(fd);
     return -1;
   }
+  // Upgrade to a per-connection shared-memory channel when the host supports it.
+  // An older host answers kIOReturnUnsupported and keeps this connection on SOCK_SEQPACKET.
+  gpulink::ShmChannel* shm = nullptr;
+  {
+    gpulink::Request srq{};
+    srq.magic = gpulink::kMagic;
+    srq.op = gpulink::kEnableShm;
+    gpulink::Reply srp{};
+    int shm_fd = -1;
+    if (!exchange(fd, srq, nullptr, srp, bytes, &shm_fd)) {
+      if (shm_fd >= 0) ::close(shm_fd);
+      if (region >= 0) ::close(region);
+      ::close(fd);
+      return -1;
+    }
+    if (srp.result == 0) {
+      if (shm_fd >= 0 && srp.out[0] == sizeof(gpulink::ShmChannel)) shm = gpulink::shm_map(shm_fd);
+      if (shm_fd >= 0) ::close(shm_fd);
+      if (!shm) {
+        // Host already switched this connection to SHM; close rather than speaking socket RPC.
+        if (region >= 0) ::close(region);
+        ::close(fd);
+        return -1;
+      }
+    } else if (shm_fd >= 0) {
+      ::close(shm_fd);
+    }
+  }
   if (!g_client) {
     g_client = rp.client;
     g_key = rp.key;
@@ -358,13 +394,14 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   } else if (region >= 0) {
     ::close(region);
   }
-  g_busy.push_back(fd);
-  return fd;
+  *out = Conn{fd, shm, 0, 0};
+  g_busy.push_back(*out);
+  return 0;
 }
 
-void give_connection(int fd, uint32_t generation, bool good) {
+void give_connection(const Conn& c, uint32_t generation, bool good) {
   std::lock_guard<std::mutex> hold(g_lock);
-  auto it = std::find(g_busy.begin(), g_busy.end(), fd);
+  auto it = std::find_if(g_busy.begin(), g_busy.end(), [&](const Conn& b) { return b.fd == c.fd; });
   if (it != g_busy.end()) {
     *it = g_busy.back();
     g_busy.pop_back();
@@ -372,17 +409,32 @@ void give_connection(int fd, uint32_t generation, bool good) {
   // One of a client that has ended since, or that failed, is not used again. A failed one
   // ends the client at the host, as any of its connections' ends does, so live attached sockets
   // stay pooled in g_idle rather than closing overflow ones.
-  if (good && generation == g_generation) g_idle.push_back(fd);
-  else ::close(fd);
+  if (good && generation == g_generation) {
+    g_idle.push_back(c);
+  } else {
+    gpulink::shm_close(c.shm);
+    gpulink::shm_unmap(c.shm);
+    ::close(c.fd);
+  }
 }
 
 // The client's end here (g_lock held): its connections closed, which is its close at the
 // host, the calls in flight on them let go. The window's range is the caller's to drop.
 void end_client() {
-  for (int fd : g_idle) ::close(fd);
+  for (const Conn& c : g_idle) {
+    gpulink::shm_close(c.shm);
+    gpulink::shm_unmap(c.shm);
+    ::close(c.fd);
+  }
   g_idle.clear();
-  // A call in flight holds its connection, and closes it as it returns.
-  for (int fd : g_busy) shutdown(fd, SHUT_RDWR);
+  // A call in flight holds its connection, and unmaps/closes it as it returns.
+  for (Conn& c : g_busy) {
+    if (c.shm) {
+      gpulink::shm_close(c.shm);
+      c.shm = nullptr;
+    }
+    shutdown(c.fd, SHUT_RDWR);
+  }
   if (g_region_fd >= 0) ::close(g_region_fd);
   g_region_fd = -1;
   g_client = g_key = 0;
@@ -529,10 +581,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string
       g_blocks.erase(it);
     }
   }
+  Conn conn{};
   uint32_t generation = 0;
-  int fd = take_connection(&generation, require_open);
-  if (fd == -2) return kIOReturnNotOpen;
-  if (fd < 0) return kIOReturnNotReady;
+  const int taken = take_connection(&conn, &generation, require_open);
+  if (taken == -2) return kIOReturnNotOpen;
+  if (taken < 0) return kIOReturnNotReady;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -543,8 +596,15 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
   gpulink::Reply rp{};
-  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out);
-  give_connection(fd, generation, answered);
+  const bool socket_wake =
+      op == gpulink::kMethod &&
+      (selector == kRgfxSelWaitCompletions || (selector == kRgfxSelTakeAnswers && !in.empty() && in[0] != 0));
+  const bool answered =
+      conn.shm
+          ? gpulink::shm_call(conn.shm, conn.fd, conn.seq, conn.last_call_ns, rq, struct_in.data(), socket_wake, rp,
+                              struct_out)
+          : exchange(conn.fd, rq, struct_in.data(), rp, struct_out);
+  give_connection(conn, generation, answered);
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
@@ -754,8 +814,14 @@ void reset_after_fork() {
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
-    for (int fd : g_idle) ::close(fd);
-    for (int fd : g_busy) ::close(fd);
+    for (const Conn& c : g_idle) {
+      gpulink::shm_unmap(c.shm);
+      ::close(c.fd);
+    }
+    for (const Conn& c : g_busy) {
+      gpulink::shm_unmap(c.shm);
+      ::close(c.fd);
+    }
     g_idle.clear();
     g_busy.clear();
     if (g_region_fd >= 0) ::close(g_region_fd);
