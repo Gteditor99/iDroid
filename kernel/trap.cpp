@@ -13,6 +13,7 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "log.h"
+#include "sysprof.h"
 #include "signals.h"
 #include "proc.h"
 #include "vm.h"
@@ -64,10 +65,12 @@ static void call(ucontext_t* uc) {
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    sysprof::Scope profile{{sysprof::Kind::Mach, 0u - static_cast<uint32_t>(num)}};
     x[0] = commpage::absolute_time();
     return;
   }
   if (num == 0x80000000ull) {  // platform call
+    sysprof::Scope profile{{sysprof::Kind::Platform, static_cast<uint32_t>(x[3])}};
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
         if (c.th) c.th->tsd = x[0];
@@ -90,6 +93,7 @@ static void call(ucontext_t* uc) {
          (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+    sysprof::Scope profile{{sysprof::Kind::Mach, static_cast<uint32_t>(n)}};
     uint64_t kr = mach(c, n, a);
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
@@ -112,6 +116,7 @@ static void call(ucontext_t* uc) {
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+  sysprof::Scope profile{{sysprof::Kind::Bsd, static_cast<uint32_t>(n)}};
   if (__builtin_expect(n == gen::B_sigreturn, 0)) {
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {

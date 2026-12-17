@@ -41,6 +41,7 @@
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
+#include "sysprof.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -1847,7 +1848,8 @@ uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
-void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
+void frames_note(uint64_t taken_ms, uint64_t queued_ns) {
+  const uint64_t queued_ms = queued_ns / 1000000;
   static uint64_t since = 0, shown = 0, queued = 0, waited = 0, longest = 0, last_queued = 0, last_shown = 0;
   // Each swap of the second as "a+b": the milliseconds from the swap before's SwapEnd to its
   // own, and from its own SwapEnd until it was shown; '<' before one given before the swap
@@ -1866,9 +1868,11 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
                          (unsigned long long)(now - queued_ms));
   last_queued = queued_ms, last_shown = now;
   if (now - since < 1000) return;
-  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s",
+  char stamp[48] = {};
+  if (sysprof::submit) snprintf(stamp, sizeof stamp, " swap_ns=%llu", (unsigned long long)queued_ns);
+  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s%s",
        (unsigned long long)shown, (unsigned long long)(now - since), (unsigned long long)(queued / shown),
-       (unsigned long long)(waited / shown), (unsigned long long)longest, each);
+       (unsigned long long)(waited / shown), (unsigned long long)longest, each, stamp);
   each_len = 0, each[0] = 0;
   since = now, shown = queued = waited = longest = 0;
 }
@@ -1880,6 +1884,7 @@ void* show_swaps(void*) {
   setpriority(PRIO_PROCESS, 0, -8);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
+  uint64_t last_queued_ns = 0;
   for (;;) {
     Swap swap;
     {
@@ -1908,6 +1913,10 @@ void* show_swaps(void*) {
       shown.clear();
       continue;
     }
+    if (sysprof::submit) {
+      sysprof::swap(last_queued_ns, swap.queued_ns);
+      last_queued_ns = swap.queued_ns;
+    }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
@@ -1929,7 +1938,7 @@ void* show_swaps(void*) {
       copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
     }
     if (swap.held) iosurface::unhold(swap.surface);
-    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
+    if (trace_frames) frames_note(taken_ms, swap.queued_ns);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -3254,6 +3263,7 @@ uint64_t user_client_trap(const uint64_t* a) {
   const Connection* conn = ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) == Kobj::kIoConnect ? g_conns.at(data) : nullptr;
   if (!conn) return static_cast<uint32_t>(kIOReturnBadArgument);
   const std::string& cls = g_nodes[conn->node].cls;
+  sysprof::Scope profile{{sysprof::Kind::IoTrap, static_cast<uint32_t>(a[1]), 0, cls.c_str()}};
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
   ILOG(kMissing, "IOConnectTrap %s index %llu", cls.c_str(), (unsigned long long)a[1]);
   return static_cast<uint32_t>(kIOReturnUnsupported);
@@ -3768,6 +3778,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
+      sysprof::Scope method{{sysprof::Kind::Method, selector}};
+      if (method.start) method.call.service = event_port ? "GPUEvent" : g_nodes[conn->node].cls.c_str();
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();

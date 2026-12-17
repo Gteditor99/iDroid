@@ -38,6 +38,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "sysprof.h"
 #include "memobj.h"
 #include "proc.h"
 #include "trap.h"
@@ -1531,8 +1532,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // A write into memory that is being made shareable: it waited, and goes again.
     // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
     // A write into a write-protected CoW snapshot range: restore writability and retry.
-    const bool handled = vm::write_held(faddr) || memobj::on_remote_fault(faddr) ||
-                         memobj::handle_write_fault(sig, si->si_code, pc, faddr);
+    const uint64_t start = sysprof::submit && g_tls_th ? sysprof::now_ns() : 0;
+    const char* handled = vm::write_held(faddr) ? "write_held" :
+                          memobj::on_remote_fault(faddr) ? "remote" :
+                          memobj::handle_write_fault(sig, si->si_code, pc, faddr) ? "cow" : nullptr;
+    if (start && handled) {
+      const uint64_t end = sysprof::now_ns();
+      auto kind = g_tls_th->in_call ? sysprof::Kind::NestedFault : sysprof::Kind::Fault;
+      sysprof::submit({kind, 0, 0, handled}, end, end - start);
+    }
     errno = saved_errno;
     if (handled) return;
   }

@@ -2,7 +2,7 @@
 
 // ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //
-//   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//   ikernel --root DIR [--log trap,missing,load,vm,path,enter,caller,frames,sysprof] [-e KEY=VALUE]... /guest/path [args...]
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
@@ -29,6 +29,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "sysprof.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -51,7 +52,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--log trap,missing,load,vm,path,enter,caller,frames,sysprof] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
@@ -64,7 +65,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"sysprof", Log::kSysprof}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -314,6 +315,22 @@ int main(int argc, char** argv) {
       logf("ikernel: wifi link: no initial reading");
   }
   install_signal_handlers();
+  if (log_on(Log::kSysprof)) {
+    pthread_t worker;
+    if (sysprof::init() && !create_host_thread(&worker, nullptr, sysprof::report, nullptr)) {
+      pthread_setname_np(worker, "sysprof");
+      pthread_detach(worker);
+      sysprof::submit = [](sysprof::Call call, uint64_t end, uint64_t elapsed) {
+        if (call.kind == sysprof::Kind::Gap) {
+          sysprof::record(0, 0, "", call, end, elapsed);
+        } else if (ThreadHost* th = current_thread()) {
+          sysprof::record(proc::self_pid(), th->host_tid, g_exe_path, call, end, elapsed);
+        }
+      };
+    } else {
+      logf("sysprof: could not start reporter");
+    }
+  }
   install_seccomp();
   char* gargv[64];
   int gargc = 0;

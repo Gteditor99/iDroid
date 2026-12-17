@@ -31,6 +31,7 @@ add_executable(ikernel
   kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
+  kernel/sysprof.cpp
   kernel/bsd.cpp
   kernel/bsd_aio.cpp
   kernel/bsd_lock.cpp

@@ -106,7 +106,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 | Option | Effect |
 | --- | --- |
-| `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
+| `--log trap,missing,load,vm,path,enter,caller,frames,sysprof` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited. `sysprof` reports guest call costs and swap gaps |
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
@@ -177,6 +177,31 @@ host scripts. To add a new patch to the shared cache:
    `root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld`.
 
 ## Profiling helpers
+
+`--log frames,sysprof` adds the last queued `swap_ns` to each display summary.
+`sysprof:` lines cover active processes in one-second intervals ending at
+`end_ns` on the same `CLOCK_MONOTONIC` clock. A `HITCH` line marks the longest
+gap of at least 60 ms between consecutive displayed swaps' queue times, including
+idle pauses. Match its `swap_ns` to `hitch_ns` in the one-second summary and
+in the 200 ms summary ending at the nearest 50 ms boundary. A late display report
+(`late=1`) only marks the gap. `dropped` counts samples that arrived late or
+could not claim a counter.
+
+Each `program[guest_pid]` line lists completed calls and total elapsed `ns`,
+including blocked time. A call belongs to the interval in which it returned,
+even if it waited across several intervals. Concurrent threads can sum to more
+than `span_ns`. Use Perfetto for CPU time. Each call entry gives
+`count/total_ns/longest_ns`. The log ranks up to 12 call types per process
+by total elapsed time. For a process with several active threads, up to six
+`tid` groups follow in order of call count. Each gives the Android TID used by
+Perfetto, totals and the thread's two most expensive call types.
+
+Totals include BSD, Mach and platform calls and handled guest VM faults. Mach sends
+(`msg.ID@guest_pid` or `msg.ID@kOBJECT_KIND`) end before the receive wait.
+Sends, IOKit methods (`io.CLASS.SELECTOR`), direct IOKit traps
+(`iotrap.CLASS.INDEX`) and faults inside calls are nested details. Adding
+them to totals would count the same time twice. Ordinary Linux page faults,
+assembly-only time reads and calls that never return bypass these counters.
 
 - `scripts/guest-ps.sh` — runs on device; lists live guest processes with host PID, name,
   CPU ticks, and thread count.

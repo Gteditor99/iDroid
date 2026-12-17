@@ -21,6 +21,7 @@
 #include "iosurface.h"
 #include "lock.h"
 #include "log.h"
+#include "sysprof.h"
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
@@ -3403,6 +3404,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
+    sysprof::Scope send{{sysprof::Kind::Send, a.id}};
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
     uint32_t remote_disp = a.bits & 0x1F;
     mig::Kobj kind = mig::Kobj::kNone;
@@ -3415,6 +3417,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       Entry* re = entry(a.remote);
       if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
+        send.call.destination = -static_cast<int>(kind);
         kdata = g->ports[re->port].kobj_data;
         if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
           int slot = static_cast<int>(kdata);
@@ -3432,6 +3435,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = MACH_SEND_INVALID_DEST;
         } else {
           Msg* m;
+          if (send.start) {
+            int receiver = g->ports[dest_id].recv_task;
+            if (receiver >= 0 && receiver < kMaxTasks) send.call.destination = g->tasks[receiver].pid;
+          }
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
