@@ -82,7 +82,7 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
+    if: false   # xtest: the iOS parts come from the fork's xtest-ios-parts release (no Mac runner free)
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -251,11 +251,11 @@ jobs:
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
+      - name: iOS parts (xtest-ios-parts release, built on a Mac by hand)
         if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: ios
-          path: build/ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download xtest-ios-parts -R "$GITHUB_REPOSITORY" -p ios.tar -D build/ios --clobber
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
         with:
