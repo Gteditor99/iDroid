@@ -60,3 +60,4 @@ A-site-calls-the-extended-range-decode-in-a-branch.patch
 Runtime-defer-secondary-render-passes-until-first-dr.patch
 Runtime-reuse-clean-shadow-subresources-across-passe.patch
 Runtime-only-export-SYNC_FD-when-timeline-WAIT_ANY-b.patch
+Runtime-trace-each-render-encoder-s-ordering-points-.patch

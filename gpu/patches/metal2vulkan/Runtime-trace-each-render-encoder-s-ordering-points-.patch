@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid contributor <noreply@localhost>
+Date: Thu, 17 Dec 2026 16:39:16 +0900
+Subject: [PATCH] Runtime: trace each render encoder's ordering points with
+ M2V_TRACE_PASSES
+
+A sampled render encoder's record now counts, after `^`, what ordered its
+draws after earlier ones: `B` in-pass barriers, `S` draws issued as one
+triangle or one instance of a split framebuffer-fetch draw, `K` restarts a
+fetching draw left out and `F` restarts a fetching draw made (also among
+the interruptions after `@`). A count of zero is left out, and so is `^`
+where all are. The group comes before the discard mask, so `@N=ns` still
+ends the record: `R.../2#..>1+0^B12S30F1~6@2=812345`.
+
+On an Xclipse 940 (S25 FE, iDroid v0.9, tiann/iDroid#2628) about half the
+sampled GPU time is Core Animation's full-screen pass of a BGRA8 colour
+with two memoryless scratch colours. Its time grows with its interruptions,
+about 90 to 250 us for each one more, while the 18 records of that pass
+with none, which discard their scratch, took 42 us at the median. A build
+that left out the restarts before split fetching draws, ordering them with
+the in-pass barrier instead, took about as long per pass. Whether the time
+follows the restarts alone or every point that drains the pipeline,
+barriers included, the record could not say: it showed the restarts, not
+the barriers or the pieces between them. With these counts, a fit of each
+record's time against its restarts, barriers and pieces answers it.
+
+Only a sampled command buffer's open render span counts; without the
+variable, nothing is recorded and no record is written.
+
+Test: ordering_points_precede_the_discard_mask_and_interruptions.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: iDroid contributor <noreply@localhost>
+---
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 158 ++++++++++++------
+ .../src/render_encoder.rs                     |  13 ++
+ 2 files changed, 124 insertions(+), 47 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 62b419300ff0bccd345dcf3c130eb4768b725715..361513ed9fe42eede69e8c04b75d12cdf947222d 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -13,9 +13,25 @@ use std::sync::OnceLock;
+ 
+ const MAX_SPANS: u32 = 256;
+ 
++/// The points inside a render encoder that order a draw after an earlier one's writes, counted
++/// in its record after `^` as `B`, `S`, `K` and `F`: in-pass barriers, draws issued as one
++/// triangle or one instance of a split framebuffer-fetch draw, restarts a fetching draw left out,
++/// and restarts a fetching draw made. The last are also among the interruptions after `@`.
++#[derive(Clone, Copy)]
++pub(crate) enum Order {
++    Barrier,
++    Piece,
++    Skipped,
++    Restart,
++}
++
++const ORDER_TAGS: [char; 4] = ['B', 'S', 'K', 'F'];
++
+ #[derive(Default)]
+ struct Span {
+     label: String,
++    orders: [u32; 4],
++    discard: DiscardMask,
+     interrupts: u32,
+ }
+ 
+@@ -135,18 +151,14 @@ impl Trace {
+ 
+     /// Attachments whose final store changed to DONT_CARE, decided at encoder end.
+     pub(crate) fn discard(&mut self, mask: DiscardMask) {
+-        if self.open && !mask.is_empty() {
+-            let label = &mut self.spans.last_mut().unwrap().label;
+-            let _ = write!(label, "~{:x}", mask.colors);
+-            if mask.depth || mask.stencil {
+-                label.push(':');
+-                if mask.depth {
+-                    label.push('d');
+-                }
+-                if mask.stencil {
+-                    label.push('s');
+-                }
+-            }
++        if self.open {
++            self.spans.last_mut().unwrap().discard = mask;
++        }
++    }
++
++    pub(crate) fn order(&mut self, order: Order, n: u32) {
++        if self.open {
++            self.spans.last_mut().unwrap().orders[order as usize] += n;
+         }
+     }
+ 
+@@ -189,7 +201,29 @@ impl Trace {
+             self.truncated, self.recording, self.committed
+         );
+         for (i, s) in self.spans.iter().enumerate() {
+-            let _ = write!(line, " {}@{}=", s.label, s.interrupts);
++            let _ = write!(line, " {}", s.label);
++            if s.orders != [0; 4] {
++                line.push('^');
++                for (tag, n) in ORDER_TAGS.iter().zip(s.orders) {
++                    if n != 0 {
++                        let _ = write!(line, "{tag}{n}");
++                    }
++                }
++            }
++            let mask = s.discard;
++            if !mask.is_empty() {
++                let _ = write!(line, "~{:x}", mask.colors);
++                if mask.depth || mask.stencil {
++                    line.push(':');
++                    if mask.depth {
++                        line.push('d');
++                    }
++                    if mask.stencil {
++                        line.push('s');
++                    }
++                }
++            }
++            let _ = write!(line, "@{}=", s.interrupts);
+             if let Some(ns) = duration(i as u32 * 2) {
+                 let _ = write!(line, "{ns}");
+             } else {
+@@ -219,25 +253,31 @@ impl Trace {
+     }
+ }
+ 
+-#[test]
+-fn completed_passes_do_not_need_calibration() {
+-    let trace = Trace {
++#[cfg(test)]
++fn closed(spans: Vec<Span>) -> Trace {
++    Trace {
+         pool: vk::QueryPool::null(),
+         recording: 1,
+         committed: 2,
+-        spans: vec![
+-            Span {
+-                label: "R".into(),
+-                interrupts: 1,
+-            },
+-            Span {
+-                label: "C".into(),
+-                interrupts: 0,
+-            },
+-        ],
++        spans,
+         open: false,
+         truncated: false,
+-    };
++    }
++}
++
++#[test]
++fn completed_passes_do_not_need_calibration() {
++    let trace = closed(vec![
++        Span {
++            label: "R".into(),
++            interrupts: 1,
++            ..Span::default()
++        },
++        Span {
++            label: "C".into(),
++            ..Span::default()
++        },
++    ]);
+     let duration = |first| match first {
+         0 => Some(42),
+         2 => None,
+@@ -253,17 +293,31 @@ fn completed_passes_do_not_need_calibration() {
+     assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
+ }
+ 
++/// The record of one render encoder, as `line` writes it, after `trace` worked on its open span.
++#[cfg(test)]
++fn record(work: impl FnOnce(&mut Trace)) -> String {
++    let mut trace = closed(vec![Span {
++        label: "R".into(),
++        ..Span::default()
++    }]);
++    trace.open = true;
++    work(&mut trace);
++    trace.open = false;
++    let line = trace.line(Some(3), None, 4, |_| Some(5)).unwrap();
++    line.rsplit(' ').next().unwrap().to_owned()
++}
++
+ #[test]
+ fn discard_label_reports_colour_depth_and_stencil_bits() {
+     let cases = [
+-        (DiscardMask::EMPTY, "R"),
++        (DiscardMask::EMPTY, "R@0=5"),
+         (
+             DiscardMask {
+                 colors: 0b10,
+                 depth: false,
+                 stencil: false,
+             },
+-            "R~2",
++            "R~2@0=5",
+         ),
+         (
+             DiscardMask {
+@@ -271,7 +325,7 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+                 depth: true,
+                 stencil: false,
+             },
+-            "R~1:d",
++            "R~1:d@0=5",
+         ),
+         (
+             DiscardMask {
+@@ -279,7 +333,7 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+                 depth: false,
+                 stencil: false,
+             },
+-            "R~1d",
++            "R~1d@0=5",
+         ),
+         (
+             DiscardMask {
+@@ -287,7 +341,7 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+                 depth: true,
+                 stencil: false,
+             },
+-            "R~0:d",
++            "R~0:d@0=5",
+         ),
+         (
+             DiscardMask {
+@@ -295,7 +349,7 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+                 depth: false,
+                 stencil: true,
+             },
+-            "R~0:s",
++            "R~0:s@0=5",
+         ),
+         (
+             DiscardMask {
+@@ -303,22 +357,32 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+                 depth: true,
+                 stencil: true,
+             },
+-            "R~5:ds",
++            "R~5:ds@0=5",
+         ),
+     ];
+     for (mask, expected) in cases {
+-        let mut trace = Trace {
+-            pool: vk::QueryPool::null(),
+-            recording: 0,
+-            committed: 0,
+-            spans: vec![Span {
+-                label: "R".into(),
+-                interrupts: 0,
+-            }],
+-            open: true,
+-            truncated: false,
+-        };
+-        trace.discard(mask);
+-        assert_eq!(trace.spans[0].label, expected);
++        assert_eq!(record(|trace| trace.discard(mask)), expected);
+     }
+ }
++
++#[test]
++fn ordering_points_precede_the_discard_mask_and_interruptions() {
++    let line = record(|trace| {
++        trace.order(Order::Barrier, 1);
++        trace.order(Order::Piece, 30);
++        trace.order(Order::Barrier, 11);
++        trace.order(Order::Restart, 1);
++        trace.interrupt();
++        trace.interrupt();
++        trace.discard(DiscardMask {
++            colors: 0x6,
++            depth: false,
++            stencil: false,
++        });
++    });
++    assert_eq!(line, "R^B12S30F1~6@2=5");
++    assert_eq!(record(|trace| trace.order(Order::Skipped, 2)), "R^K2@0=5");
++    let mut closed = closed(vec![Span::default()]);
++    closed.order(Order::Barrier, 1);
++    assert_eq!(closed.spans[0].orders, [0; 4]);
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..e33e75771ba9592a3941546ad483fd6c8303cc61 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -153,6 +153,7 @@ use crate::pass::{
+     layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction,
+     Target, VisibilityResultType, YCbCrTarget,
+ };
++use crate::pass_trace::Order;
+ use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
+ use crate::record::{memory_barrier, Reach};
+ use crate::render::{
+@@ -3326,9 +3327,18 @@ impl RenderCommandEncoder {
+         building.count(Metric::OtherBarriers);
+         building.count(Metric::InPassBarriers);
+         self.pixel_owed = false;
++        self.traced(Order::Barrier, 1);
+         Ok(())
+     }
+ 
++    /// Counts `n` ordering points in the render encoder's record of a sampled command buffer
++    /// (`M2V_TRACE_PASSES`).
++    fn traced(&mut self, order: Order, n: u32) {
++        if let Some(trace) = (self.building.as_deref_mut()).and_then(Building::pass_trace) {
++            trace.order(order, n);
++        }
++    }
++
+     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+     /// mark pending writes stale in case a fetched attachment uses a shadow.
+     ///
+@@ -3360,8 +3370,10 @@ impl RenderCommandEncoder {
+             if let Some(building) = self.building.as_mut() {
+                 building.count(Metric::FetchRestartsSkipped);
+             }
++            self.traced(Order::Skipped, 1);
+             return Ok(());
+         }
++        self.traced(Order::Restart, 1);
+         self.ordered()
+     }
+ 
+@@ -4564,6 +4576,7 @@ impl RenderCommandEncoder {
+         .map(|vertices| vertices / 3);
+         if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
+             self.order_fetch_split(fetch_split_tail)?;
++            self.traced(Order::Piece, count.saturating_mul(triangles.unwrap_or(1)));
+             for instance in 0..count {
+                 for triangle in 0..triangles.unwrap_or(1) {
+                     let piece = match call {
