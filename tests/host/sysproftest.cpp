@@ -197,10 +197,10 @@ int main() {
     record(39, 1003, "backboardd", {Kind::Method, 0x107, 0, "RgfxAccelerator", &comp_d},
            2930 * ms, 200000, "RgfxCompletion");
 
-    // psynch_mutexwait with definite grant_tid.
-    Detail mtx_d{};
-    mtx_d.futex = {0x1000, 0, false, 1002};
-    record(39, 1004, "backboardd", {Kind::Bsd, gen::B_psynch_mutexwait, 0, nullptr, &mtx_d},
+    // The rwlock grant goes directly to one waiter. Mutex grants are counted.
+    Detail rw_d{};
+    rw_d.futex = {0x1000, 0, false, 1002};
+    record(39, 1004, "backboardd", {Kind::Bsd, gen::B_psynch_rw_wrlock, 0, nullptr, &rw_d},
            2940 * ms, 3 * ms, "worker-a");
 
     // psynch_cvwait with a unique overlapping short (< 1 ms) psynch_cvsignal from tid=1005.
@@ -237,6 +237,14 @@ int main() {
     record(39, 1006, "backboardd", {Kind::Bsd, gen::B_psynch_cvwait, 0, nullptr, &to_d},
            2990 * ms, 5 * ms, "worker-b");
 
+    Detail mutex_wait{}, mutex_drop{};
+    mutex_wait.futex = {0x6000, 0, false, 0};
+    mutex_drop.futex = {0x6000, 1, true, 0};
+    record(39, 1006, "backboardd", {Kind::Bsd, gen::B_psynch_mutexwait, 0, nullptr, &mutex_wait},
+           2994 * ms, 3 * ms, "worker-b");
+    record(39, 1005, "backboardd", {Kind::Bsd, gen::B_psynch_mutexdrop, 0, nullptr, &mutex_drop},
+           2993 * ms, 10000, "signaler");
+
     // Cross-fork ring write from Preferences child.
     pid_t sub = fork();
     assert(sub >= 0);
@@ -260,19 +268,7 @@ int main() {
       return {};
     };
 
-    // Exactly 11 expected events:
-    // 1. workq_kernreturn (2810ms)
-    // 2. mach_msg2_trap recv (2850ms)
-    // 3. Preferences read (2860ms)
-    // 4. mach_msg2_trap send+recv timeout (2920ms)
-    // 5. WaitCompletions 0x107 (2930ms)
-    // 6. psynch_mutexwait (2940ms)
-    // 7. psynch_cvwait (2960ms)
-    // 8. ulock_wait ambiguous (2980ms)
-    // 9. psynch_cvwait ETIMEDOUT (2990ms)
-    // 10. Preferences fork-io open (2995ms)
-    // 11. RgfxAccelerator.5 overlapping swap (3010ms)
-    assert(evs.size() == 11);
+    assert(evs.size() == 12);
     assert(find_ev("SpringBoard[").empty());
     assert(find_ev("bsd.75.madvise").empty());
     assert(find_ev("futex=0x4000").empty());
@@ -295,8 +291,10 @@ int main() {
     assert(e_comp.find("thread=RgfxCompletion") != std::string::npos);
     assert(e_comp.find("wakes_in=10 wakes_out=11 result=0") != std::string::npos);
 
-    std::string e_mtx = find_ev("futex=0x1000");
-    assert(e_mtx.find("futex_result=0 grant_tid=1002") != std::string::npos);
+    std::string e_rw = find_ev("futex=0x1000");
+    assert(e_rw.find("futex_result=0 grant_tid=1002") != std::string::npos);
+
+    assert(find_ev("psynch_mutexwait").find("futex_result=0 possible_waker_tid=1005") != std::string::npos);
 
     std::string e_cv = find_ev("futex=0x2000");
     assert(e_cv.find("futex_result=0 possible_waker_tid=1005") != std::string::npos);
