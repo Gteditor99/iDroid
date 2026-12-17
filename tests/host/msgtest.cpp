@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <thread>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
@@ -26,6 +27,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/sysprof.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -263,14 +265,13 @@ static void* xtask_self(void* arg) {
 }
 
 // Sends an empty message to `port` (a receive right here: MAKE_SEND).
-static bool send_empty(uint32_t port, uint32_t id) {
+static bool send_empty(uint32_t port, uint32_t id, trap::Ctx ctx = {}) {
   uint8_t msg[24] = {};
   uint32_t bits = 20, sz = sizeof msg;
   memcpy(msg, &bits, 4);
   memcpy(msg + 4, &sz, 4);
   memcpy(msg + 8, &port, 4);
   memcpy(msg + 20, &id, 4);
-  trap::Ctx ctx{};
   ipc::MsgArgs a{};
   a.options = 1;  // MACH_SEND_MSG
   a.bits = bits;
@@ -279,6 +280,39 @@ static bool send_empty(uint32_t port, uint32_t id) {
   a.id = id;
   a.buf = reinterpret_cast<uint64_t>(msg);
   return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+}
+
+static void profiled_receive() {
+  const auto port = ipc::port_allocate(1);
+  sysprof::Detail send{}, recv{};
+  ThreadHost sender{};
+  sender.host_tid = gettid();
+  sysprof::submit = [](sysprof::Call, uint64_t, uint64_t) {};
+  uint64_t result = 0;
+  uint32_t header[32]{};
+  std::thread receiver([&] {
+    trap::Ctx ctx{nullptr, nullptr, &recv};
+    ipc::MsgArgs a{};
+    a.options = 2 | 0x100;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+    a.timeout_ms = 5000;
+    a.buf = reinterpret_cast<uint64_t>(header);
+    a.rcv_size = sizeof header;
+    a.rcv_name = port;
+    result = ipc::mach_msg(ctx, a);
+  });
+  for (int i = 0; i < 400 && !ipc::port_receive_waiters(ipc::current_task(), port); ++i) usleep(5000);
+  check(send_empty(port, 0x1234, {nullptr, &sender, &send}), "profiled message sent");
+  receiver.join();
+  sysprof::submit = nullptr;
+  check(result == ipc::MACH_MSG_SUCCESS && header[3] == port && header[5] == 0x1234,
+        "profiled receive preserves the message header");
+  check(send.message.send && send.message.remote == port && send.message.send_dest == getpid() &&
+            send.message.send_id == header[5], "profiled send identifies destination and message");
+  const auto& m = recv.message;
+  check(m.recv && m.waited && m.delivered && m.receive == port && m.member == port && m.recv_id == header[5] &&
+            m.sender_pid == getpid() && m.sender_tid == sender.host_tid,
+        "blocked receive identifies the delivered message and sender");
+  ipc::port_destroy(ipc::current_task(), port);
 }
 
 // Sends `right` (a name here, with `disposition`) in a port descriptor to `port` (MAKE_SEND).
@@ -474,6 +508,7 @@ int main() {
   ipc::init(static_cast<int32_t>(getpid()));
   blocked_receiver_wakes();
   blocked_receiver_round_trip();
+  profiled_receive();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
