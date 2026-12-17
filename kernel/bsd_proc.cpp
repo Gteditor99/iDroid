@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,8 @@
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
+#include "signals.h"
+#include "sysprof.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -256,7 +259,7 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
 }
 
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-Sys proc_info(Ctx&, const uint64_t* a) {
+Sys proc_info(Ctx& c, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
   int pid = static_cast<int>(a[1]);
   int flavor = static_cast<int>(a[2]);
@@ -671,7 +674,30 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
-    case 5:   // SETCONTROL
+    case 5: {  // SETCONTROL
+      // PROC_SELFSET_THREADNAME (2): remember the guest thread name for profiling
+      // without changing host /proc comm or guest-visible behavior.
+      if (flavor == 2 && sysprof::submit && c.th && buf && cap > 0) {
+        size_t max = std::min<size_t>(static_cast<size_t>(cap), sizeof c.th->thread_name - 1);
+        char name[sizeof c.th->thread_name]{};
+        size_t len = 0;
+        bool ok = true;
+        while (len < max) {
+          size_t n = std::min<size_t>(max - len, 4096 - ((buf + len) & 4095));
+          if (!idroid::trap::copy_in(name + len, buf + len, n)) {
+            ok = false;
+            break;
+          }
+          if (memchr(name + len, 0, n)) break;
+          len += n;
+        }
+        if (ok) {
+          name[sizeof name - 1] = 0;
+          memcpy(c.th->thread_name, name, sizeof c.th->thread_name);
+        }
+      }
+      return Sys::ok();
+    }
     case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
