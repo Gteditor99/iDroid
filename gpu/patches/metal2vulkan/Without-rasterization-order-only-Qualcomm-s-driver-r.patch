@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid contributor <noreply@localhost>
+Date: Thu, 17 Dec 2026 16:44:15 +0900
+Subject: [PATCH] Without rasterization order, only Qualcomm's driver restarts
+ before fetching draws
+
+Without rasterization order a framebuffer-fetch draw is split one instance
+or triangle at a time, and the in-pass by-region barrier orders each
+piece's reads after the writes before it. On top of that barrier the
+rendering was ended and begun again before such a draw, where the draw
+before it in the rendering instance was not one (or none came before it),
+and before a fetching draw recorded whole after an ordinary draw. Both
+restarts were measured as needed on an Adreno 750, whose in-place reads
+did not always see an ordinary draw's writes with the barrier alone
+(black rounded corners, a missing search glyph). Vulkan orders those
+writes before those reads with the subpass's by-region dependency on
+itself, which is the barrier.
+
+The restarts now happen only on Qualcomm's driver (Core::fetch_restarts,
+beside adreno_two_subpasses and rebinds_arrays). Elsewhere the fetching
+draw owes the in-pass barrier (pixel_owed), the first in-place read of a
+rendering instance still orders the load (in_place_first_pending), and a
+shadowed attachment's pending writes are still marked stale where the
+pass drew. Metrics::fetch_restarts_skipped counts each restart left out,
+and so does M2V_TRACE_PASSES's `K`. A pass whose first draw is a split
+fetching draw no longer opens its rendering inline for the restart, so it
+may still discard its memoryless attachments.
+
+This is unmeasured on the Xclipse 940 it is meant for, and it may not
+help there. In the Xclipse 940 traces of tiann/iDroid#2628 (S25 FE, iDroid
+v0.9), Core Animation's full-screen pass of a BGRA8 colour with two
+memoryless scratch colours took 50.5% of 890.7 ms sampled GPU time: 459
+records, median 592 us, 362 us at one to three interruptions and 1601 us at
+four or more, about 92 us more for each one more (a least-squares fit, R^2
+0.23). The 18 records with none took 42 us at the median. The reporter's
+own build, which ordered split fetching draws by the in-pass barrier
+instead of a restart much as this does, made all 606 of those records
+uninterrupted, and they took a median of 839 us at 8% more pixels: no
+faster per pass. If the Xclipse driver drains the pipeline at the barrier
+as at a restart, the time follows the ordering points, and this saves only
+the restarts' store and load, which on an immediate-mode GPU looked nearly
+free. The ordering counts of the commit before this one, traced with and
+without this change, say which.
+
+Test: the device tests in tests/fetch.rs expect the restarts only where
+fetch_restarts holds (overlapping_fetches_in_one_draw_see_both_writes_in_place,
+overlapping_instances_of_one_fetch_draw_see_both_writes_in_place,
+instances_of_a_fetching_strip_draw_in_order_under_their_own_ids,
+a_fetch_draw_recorded_whole_restarts_after_an_ordinary_draw_alone). They
+run on a device without rasterization order or the feedback loop, and
+none was at hand: they were compiled under --cfg m2v_gpu, not run.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: iDroid contributor <noreply@localhost>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  9 +++---
+ crates/metal2vulkan-runtime/src/device.rs     | 11 +++++++
+ .../src/render_encoder.rs                     | 31 +++++++++++-------
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 32 +++++++++++++------
+ 4 files changed, 59 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index a449d58713828c4621936e74268aace2a7996a57..1bd1576275b4766c5a435c81355937185a0ffc78 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -4930,10 +4930,11 @@ pub struct Metrics {
+     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
+     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
+     pub rendering_interrupts: u64,
+-    /// Restarts before a framebuffer-fetch draw split one instance or triangle at a time (on a
+-    /// device without rasterization order) that the encoder did not make, its rendering instance
+-    /// having drawn nothing yet or its last draw being such a split draw
+-    /// (`crate::render_encoder`). No Metal counterpart.
++    /// Restarts before a framebuffer-fetch draw split one instance or triangle at a time, or
++    /// recorded whole after an ordinary draw (on a device without rasterization order), that the
++    /// encoder did not make: its rendering instance's last draw being such a split draw, or, on a
++    /// device whose in-pass barrier alone orders such draws (`Core::fetch_restarts` false), every
++    /// one (`crate::render_encoder`). No Metal counterpart.
+     pub fetch_restarts_skipped: u64,
+     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
+     /// stage and past the state's on this device, which the stage's Vulkan limits hold
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..3c13188ef792919fe7745b34d69139f7bc09863d 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -290,6 +290,15 @@ pub(crate) struct Core {
+     /// bind, the image of a texture since released; bound again before the draw, it sampled its
+     /// texture.
+     pub(crate) rebinds_arrays: bool,
++    /// Whether, without rasterization order ([`raster_order`](Self::raster_order)), a
++    /// framebuffer-fetch draw ends and begins the rendering again before its reads where the draw
++    /// before it in the rendering instance was not one, or where none came before it
++    /// (`crate::render_encoder`'s `order_fetch_split`): on Qualcomm's driver
++    /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), where the in-pass barrier alone did not always show
++    /// an Adreno 750's in-place reads what an ordinary draw before them wrote (black rounded
++    /// corners, a missing glyph). Elsewhere that barrier orders them, as Vulkan specifies for a
++    /// by-region dependency of a subpass on itself.
++    pub(crate) fetch_restarts: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -1190,6 +1199,7 @@ impl Device {
+         let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let adreno_two_subpasses = qualcomm;
+         let rebinds_arrays = qualcomm;
++        let fetch_restarts = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+             eprintln!(
+@@ -1258,6 +1268,7 @@ impl Device {
+             unified_memory,
+             adreno_two_subpasses,
+             rebinds_arrays,
++            fetch_restarts,
+             counters,
+             ticks,
+             calibrated,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e33e75771ba9592a3941546ad483fd6c8303cc61..328316169044b5281424ce4d8349acd01a9d7cf7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1101,7 +1101,8 @@ pub struct RenderCommandEncoder {
+     fetch_split_tail: bool,
+     /// The last draw recorded in the current rendering instance fetched in place, whole or a
+     /// piece of a split draw: a framebuffer-fetch draw recorded whole orders its reads after it
+-    /// by the in-pass barrier. After any other draw it restarts ([`Self::order_fetch_split`]).
++    /// by the in-pass barrier. After any other draw it restarts where the device needs it
++    /// ([`Self::order_fetch_split`]).
+     fetch_tail: bool,
+     /// A draw was recorded in the current rendering instance: since the pass began, or since the
+     /// last interrupt began it again.
+@@ -3354,18 +3355,25 @@ impl RenderCommandEncoder {
+     /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
+     /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
+     /// many instances as its clip leaves, and where that is one the path went missing.
++    ///
++    /// Only a device that needs them restarts so (`Core::fetch_restarts`). Elsewhere the in-pass
++    /// barrier orders every such draw: the draw owes it (`pixel_owed`), and the first in-place
++    /// read of a rendering instance orders the load by it (`in_place_first_pending`).
+     fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
+-        // The first split immediately calls `ordered()`, which interrupts rendering; open inline
+-        // rather than allocating a deferred secondary only to flush it.
+-        if !self.begun {
+-            self.discard_allowed = false;
++        let restart = self.core.fetch_restarts && !(tail && self.drew_here);
++        if restart {
++            // The restart interrupts rendering at once; open inline rather than allocating a
++            // deferred secondary only to flush it.
++            if !self.begun {
++                self.discard_allowed = false;
++            }
++            // The first split must order the load even before the first draw has begun rendering.
++            self.rendering()?;
+         }
+-        // The first split must order the load even before the first draw has begun rendering.
+-        self.rendering()?;
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
+-        if tail && self.drew_here {
++        if !restart {
+             self.pixel_owed = true;
+             if let Some(building) = self.building.as_mut() {
+                 building.count(Metric::FetchRestartsSkipped);
+@@ -4512,8 +4520,9 @@ impl RenderCommandEncoder {
+         // Without rasterization ordering, preserve the order of framebuffer fetches, and of the
+         // blends the shader computes over them, by issuing one instance, and of a list one
+         // triangle, at a time so the in-pass barrier can order their reads.
+-        // Restart before the draw to store and reload the attachments. On Adreno 750 this
+-        // avoids black edges on in-place reads, without copying attachments per piece.
++        // On Adreno 750, restart before the draw to store and reload the attachments
++        // (`Core::fetch_restarts`): this avoids black edges on in-place reads, without copying
++        // attachments per piece.
+         // Skip draws whose shaders can observe the split or whose results prevent it.
+         if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
+             self.ensure_own_inputs(true)?;
+@@ -4624,7 +4633,7 @@ impl RenderCommandEncoder {
+         // A draw of nothing records nothing once it is checked, so it restarts nothing either.
+         let empty = count == Some(0) || instance_count == 0;
+         // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
+-        // restart, as a split one does.
++        // restart where a split one does (`Core::fetch_restarts`).
+         if separate_fetches && !empty && self.drew_here && !self.fetch_tail {
+             self.order_fetch_split(false)?;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index f0e7649ec69619dc6d0298732f05017e618cddbc..c1be2e8336e2a4d74b0133d13b4687a9d0067a48 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -362,6 +362,12 @@ pub(crate) mod on_device {
+                 counted.in_place_reads, 2,
+                 "{name}: one input read per triangle"
+             );
++            // Only a device that needs it restarts before a split draw first in its rendering
++            // instance; elsewhere the in-pass barrier orders the load and every triangle.
++            let fetch_restarts = device.core().fetch_restarts;
++            if !fetch_restarts {
++                assert_eq!(counted.interrupts, 0, "{name}: no restart");
++            }
+             assert_eq!(counted.copies, 0, "{name}: no shadow copies");
+             let texel: Vec<u8> = [4u32, 8, 12, 25]
+                 .into_iter()
+@@ -374,7 +380,8 @@ pub(crate) mod on_device {
+             );
+ 
+             // A second split draw in the same rendering still orders every triangle,
+-            // but no longer needs to store and reload the attachment between draws.
++            // but no longer needs to store and reload the attachment between draws. Without
++            // `fetch_restarts` the first one left its restart out too.
+             let counters = device.counters();
+             let before = counters.metrics().fetch_restarts_skipped;
+             let (drew, pair) = pass_with_triangles(
+@@ -394,8 +401,8 @@ pub(crate) mod on_device {
+             );
+             assert_eq!(
+                 counters.metrics().fetch_restarts_skipped - before,
+-                1,
+-                "{name}: only the second draw can skip its restart"
++                if fetch_restarts { 1 } else { 2 },
++                "{name}: the draws that skip their restart"
+             );
+             let texel: Vec<u8> = [40u32, 80, 120, 241]
+                 .into_iter()
+@@ -433,7 +440,7 @@ pub(crate) mod on_device {
+     /// coverage: without rasterization order each instance is a draw of its own, so the second
+     /// reads what the first wrote, and with two triangles an instance, each of those too. The
+     /// pass's second such draw follows the first one's last instance with no restart
+-    /// (`Metrics::fetch_restarts_skipped`).
++    /// (`Metrics::fetch_restarts_skipped`), and without `Core::fetch_restarts` so does the first.
+     #[test]
+     fn overlapping_instances_of_one_fetch_draw_see_both_writes_in_place() {
+         let Some(d) = fetching(
+@@ -478,7 +485,12 @@ pub(crate) mod on_device {
+                 let fetches = 2 * draws * triangles;
+                 assert_eq!(counted.in_place_reads, u64::from(fetches), "{what}: reads");
+                 assert_eq!(counted.copies, 0, "{what}: no shadow copies");
+-                assert_eq!(skipped, u64::from(draws - 1), "{what}: restarts left out");
++                let first = u32::from(device.core().fetch_restarts);
++                assert_eq!(
++                    skipped,
++                    u64::from(draws - first),
++                    "{what}: restarts left out"
++                );
+                 assert_eq!(read(&color, 16), counted_texels(fetches), "{what}");
+             }
+         });
+@@ -558,7 +570,8 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+     /// than 0, as Core Animation draws a path's coverage, whose fragments write
+     /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
+     /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
+-    /// it. The second draw, indexed, needs no restart after the first.
++    /// it. The second draw, indexed, needs no restart after the first, and without
++    /// `Core::fetch_restarts` neither does the first.
+     #[test]
+     fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
+         let Some(library) = strips() else { return };
+@@ -625,7 +638,7 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+             );
+             assert_eq!(
+                 after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+-                1,
++                2 - u64::from(device.core().fetch_restarts),
+                 "{name}: the second draw needs no restart"
+             );
+             let texel: Vec<u8> = [0u32, 0, 0, 1]
+@@ -643,7 +656,8 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+ 
+     /// Fetching strips of one instance, which are recorded whole, as Core Animation blits a path's
+     /// coverage where its clip leaves one: after an ordinary draw over the same pixels one
+-    /// restarts the rendering, as a split draw does, and reads what that draw wrote. One after
++    /// restarts the rendering where a split draw does (`Core::fetch_restarts`), else orders by the
++    /// in-pass barrier alone, and reads what that draw wrote. One after
+     /// another fetching draw, or first in its pass, restarts nothing, and a draw of no vertices or
+     /// no instances neither restarts nor comes between two that fetch.
+     #[test]
+@@ -743,7 +757,7 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+                 );
+                 assert_eq!(
+                     after.rendering_interrupts - before.rendering_interrupts,
+-                    restarts,
++                    restarts * u64::from(device.core().fetch_restarts),
+                     "{what}: restarts"
+                 );
+                 let texel: Vec<u8> = [0u32, 0, 0, 1]

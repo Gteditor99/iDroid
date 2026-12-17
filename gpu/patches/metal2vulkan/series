@@ -69,3 +69,4 @@ Runtime-disable-AFBC-on-2D-color-OPTIMAL-images-for-.patch
 Runtime-keep-declared-Shared-heap-coherence-on-Mali-.patch
 BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
 Runtime-trace-each-render-encoder-s-ordering-points-.patch
+Without-rasterization-order-only-Qualcomm-s-driver-r.patch
