@@ -431,7 +431,13 @@ final class Gpu {
     }
 
     static List<String> hostFlags(File home) {
-        return Kernel.lines(new File(home, "gpu-host.args"));
+        // Xclipse A/B test build: sample one in 16 command buffers' passes (M2V_TRACE_PASSES)
+        // into gpu-host.log, so the exported logs carry the per-pass ordering counts.
+        List<String> flags = new ArrayList<>();
+        flags.add("--env");
+        flags.add("M2V_TRACE_PASSES=16");
+        flags.addAll(Kernel.lines(new File(home, "gpu-host.args")));
+        return flags;
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
