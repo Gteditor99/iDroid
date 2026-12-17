@@ -85,7 +85,7 @@ struct Start {
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
 };
-void park_until_request(Worker* w);
+bool park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
@@ -350,7 +350,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
 }
 
 // Blocks until start_worker hands this worker a request (w->req).
-void park_until_request(Worker* w) {
+bool park_until_request(Worker* w) {
   {
     Hold h(g_wq_lock);
     if (w->constrained) {
@@ -366,13 +366,17 @@ void park_until_request(Worker* w) {
       --g_npending;
       if (c) ++g_constrained;
       w->constrained = c;
-      return;
+      return false;
     }
     w->wake.store(0);
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  bool waited = false;
+  while (w->wake.load(std::memory_order_acquire) == 0) {
+    if (futex(&w->wake, FUTEX_WAIT_PRIVATE, 0) == 0) waited = true;
+  }
+  return waited;
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -408,7 +412,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     }
     w->serving_wl = 0;
     while (true) {
-      park_until_request(w);
+      if (park_until_request(w)) c.waited = true;
       sync_worker_port(c.th, w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
@@ -425,7 +429,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
   }
   while (true) {
-    park_until_request(w);
+    if (park_until_request(w)) c.waited = true;
     sync_worker_port(c.th, w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }

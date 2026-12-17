@@ -423,7 +423,7 @@ void record(int pid, int tid, const char* path, Call call, uint64_t end, uint64_
   if (hash <= kBusy) hash += 2;
   const char* slash = strrchr(path, '/');
   const char* program = slash ? slash + 1 : path;
-  if (elapsed >= kSlow || blocking(call))
+  if (elapsed >= kSlow || call.waited || blocking(call))
     remember(pid, tid, program, thread, call, end, elapsed);
   const char* service = call.service ? call.service : "";
   for (unsigned i = 0; i < 32; ++i) {

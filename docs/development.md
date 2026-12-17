@@ -191,7 +191,8 @@ could not claim a counter.
 For each gap of at least 60 ms, `sysprof: EVENT` lines show completed calls
 that overlap the interval from 100 ms before the gap through the swap. The
 profiler keeps calls that took at least 1 ms and shorter waits on Mach messages,
-semaphores, timers, event links, locks, condition variables, and GPU completions.
+semaphores, timers, event links, locks, condition variables, kernel event queues,
+workqueues, and GPU completions.
 A call still in progress when the reporter reads the ring has no event yet.
 
 By default the profiler keeps 512 events per thread for `backboardd` and

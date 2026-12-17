@@ -151,6 +151,10 @@ int main() {
     // Window boundary checks:
     // Ended before first (2800 ms): excluded.
     record(39, 1001, "backboardd", {Kind::Bsd, gen::B_madvise}, 2799 * ms, 5 * ms, "CA Render\tThread");
+    Call queue{Kind::Bsd, gen::B_kevent64};
+    record(39, 1001, "backboardd", queue, 2800 * ms, 100000);
+    queue.waited = true;
+    record(39, 1001, "backboardd", queue, 2801 * ms, 100000);
     // Started before first (2790 ms) and ended inside window (2810 ms): included.
     record(39, 1001, "backboardd", {Kind::Bsd, gen::B_workq_kernreturn}, 2810 * ms, 20 * ms, "CA Render\tThread");
     // Started inside window (2990 ms) and ended after swap (3010 ms): included.
@@ -268,7 +272,8 @@ int main() {
       return {};
     };
 
-    assert(evs.size() == 12);
+    assert(evs.size() == 13);
+    assert(find_ev("kevent64").find("end_ns=2801000000") != std::string::npos);
     assert(find_ev("SpringBoard[").empty());
     assert(find_ev("bsd.75.madvise").empty());
     assert(find_ev("futex=0x4000").empty());
