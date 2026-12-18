@@ -63,7 +63,10 @@ enum Op : uint32_t {
   // drawn into again at once, while this picture is still on the screen. in[1], where nonzero,
   // is when the compositor gave the swap (its SwapEnd, CLOCK_MONOTONIC nanoseconds) and in[2]
   // the panel's refresh period in nanoseconds: the host times its part of the frame, the swap
-  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp).
+  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp). in[3], where
+  // nonzero, is the swap's id: kShown names the swap by it once its picture is on the screen.
+  // in[4], where nonzero, is the time the screen is not to show the picture before
+  // (CLOCK_MONOTONIC nanoseconds).
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
@@ -84,8 +87,11 @@ enum Op : uint32_t {
   kSurfaceGone = 14,
 
   // One wait, one present and one release, in order. in[0..2] as kPresent,
-  // in[3..5] as kEventWait and in[6..7] as kEventSignal. out[0] is SwapResult.
-  // An older host returns kIOReturnUnsupported before touching any event.
+  // in[3..5] as kEventWait and in[6..7] as kEventSignal; in[8..9], where given, as
+  // kPresent's in[3..4]. out[0] is SwapResult.
+  // An older host returns kIOReturnUnsupported before touching any event. One from before
+  // in[8..9] takes eight scalars and no other count: it answers ten kIOReturnBadArgument, also
+  // before touching any event, and is asked again with eight (ask_swap).
   kSwap = 15,
 
   // Upgrades a client connection (after kOpen or kAttach) to a shared-memory RPC channel
@@ -94,7 +100,18 @@ enum Op : uint32_t {
   // the socket remains open for peer-death detection and blocking-wait wakeups.
   // An older host returns kIOReturnUnsupported and the connection stays on SOCK_SEQPACKET.
   kEnableShm = 16,
+
+  // The swaps the screen has shown: returns once the app that shows the display's pictures
+  // has said so of one (kernel/display_link.h's 'IDPT'), or after in[0] milliseconds. out[0] is
+  // how many swaps follow (0 after the wait), kShownMax at most, three scalars each, oldest
+  // first: the id its present gave (kPresent's in[3]), when its picture was on the glass
+  // (CLOCK_MONOTONIC nanoseconds), and how long before that the screen's compositor took the
+  // picture (nanoseconds, 0 where it is not known). A swap is told of once, to whoever asks
+  // first; one whose picture never reached the glass, never. kIOReturnUnsupported where nothing
+  // shows the host's pictures. Of no client.
+  kShown = 17,
 };
+inline constexpr uint32_t kShownMax = 5;
 
 enum class SwapResult : uint64_t {
   Separate,    // use the three individual requests
@@ -113,6 +130,23 @@ SwapResult run_swap(Wait wait, Present present, Signal signal) {
   if (!present(&copied)) return SwapResult::Panel;
   if (!copied) return SwapResult::Held;
   return signal() ? SwapResult::Released : SwapResult::Copied;
+}
+
+// A kSwap asked of a host that may be from before the swap's id and time (in[8..9]).
+// `ask(whole)` gives the request, with those two scalars or without, and returns the host's
+// result. That host answers the whole request `refused` (kIOReturnBadArgument) before it touches
+// an event, so the swap is given it once more without them, and `*plain` keeps that this host
+// takes no more: the swaps after it are asked that way at once. Any other result is the swap's
+// and stands: a reply that was lost may follow a present that was done, and nothing is asked
+// twice for it.
+template <class Ask>
+int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
+  if (*plain) return ask(false);
+  const int32_t result = ask(true);
+  if (result != refused) return result;
+  const int32_t again = ask(false);
+  if (again != refused) *plain = true;
+  return again;
 }
 
 struct Request {

@@ -642,7 +642,8 @@ class Host {
           rp.result = display_signal(rq.in[0], rq.in[1]);
           break;
         case gpulink::kSwap: {
-          if (rq.scalars_in != 8 || !rq.in[0] || rq.in[0] > UINT32_MAX || rq.in[5] > UINT32_MAX) {
+          if ((rq.scalars_in != 8 && rq.scalars_in != 10) || !rq.in[0] || rq.in[0] > UINT32_MAX ||
+              rq.in[5] > UINT32_MAX || (rq.scalars_in == 10 && rq.in[8] > UINT32_MAX)) {
             rp.result = kIOReturnBadArgument;
             break;
           }
@@ -670,6 +671,8 @@ class Host {
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
                 const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2],
+                                        rq.scalars_in == 10 ? static_cast<uint32_t>(rq.in[8]) : 0,
+                                        rq.scalars_in == 10 ? rq.in[9] : 0,
                                         frame ? &*frame : nullptr) == kIOReturnSuccess;
                 if (frame) frame->mark(FrameTrace::Returned);
                 return ok;
@@ -696,10 +699,29 @@ class Host {
           }
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0, frame ? &*frame : nullptr);
+                              rq.scalars_in > 2 ? rq.in[2] : 0,
+                              rq.scalars_in > 3 ? static_cast<uint32_t>(rq.in[3]) : 0,
+                              rq.scalars_in > 4 ? rq.in[4] : 0, frame ? &*frame : nullptr);
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));
+          }
+          break;
+        }
+        case gpulink::kShown: {
+          if (!display_out_) {
+            rp.result = kIOReturnUnsupported;
+            break;
+          }
+          DisplayOut::Shown shown[gpulink::kShownMax];
+          const int n = display_out_->take_shown(shown, gpulink::kShownMax,
+                                                 std::min<uint64_t>(rq.scalars_in ? rq.in[0] : 0, 5000));
+          rp.scalars_out = static_cast<uint32_t>(1 + 3 * n);
+          rp.out[0] = static_cast<uint64_t>(n);
+          for (int k = 0; k < n; ++k) {
+            rp.out[1 + 3 * k] = shown[k].swap;
+            rp.out[2 + 3 * k] = shown[k].glass_ns;
+            rp.out[3 + 3 * k] = shown[k].lead_ns;
           }
           break;
         }
@@ -3568,9 +3590,11 @@ class Host {
   // `period_ns` the panel's refresh period: a present reports to the frame hint (frame_hint.hpp)
   // how long its frame took from there to the window's picture when it drew, or how long the
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
-  // swap-to-picture statistics).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
-                  FrameTrace* frame = nullptr) {
+  // swap-to-picture statistics). `swap`, where nonzero, is the swap's id, which the display tells
+  // of once the frame is on the glass (kShown); `not_before_ns`, where nonzero, the time the
+  // screen is not to show the picture before.
+  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
+                  uint64_t not_before_ns, FrameTrace* frame = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
@@ -3599,7 +3623,7 @@ class Host {
     if (surface == refused_surface_) return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
-    display_out_->note_presented();
+    display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
@@ -3610,13 +3634,18 @@ class Host {
       frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
     }
     copies_.erase(pending);
-    if (state == CopyState::kRefused) return kIOReturnUnsupported;
+    if (state == CopyState::kRefused) {
+      display_out_->forget_presented(swap);
+      return kIOReturnUnsupported;
+    }
     const bool drawn = state == CopyState::kDrawn;
-    if (drawn)
+    if (drawn) {
+      display_out_->note_drawn(swap);
       *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+    } else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0) {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
+    }
     hold.unlock();
     // Placement also needs the measured work when performance hints are disabled.
     const uint64_t now = since_ns ? record_now_ns() : 0;

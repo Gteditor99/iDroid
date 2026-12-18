@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <jni.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -229,7 +231,7 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  const uint32_t flags = (!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u;
+  const uint32_t flags = ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -461,12 +463,110 @@ static void tell_java(jmethodID method) {
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+// When a frame is on the glass, for a host that asks (kDisplayGlassTime): a transaction's end
+// comes with the time SurfaceFlinger took (latched) its frame and a fence that signals as the
+// panel shows it; the fence's time is the refresh's own (CLOCK_MONOTONIC). The end comes before
+// that refresh, and other frames' callbacks stand behind this one, so a thread of its own waits
+// for each fence.
+struct Glass {
+  uint32_t generation, seq;
+  int64_t latch_ns;
+  int fence;  // the present fence, owned; -1 where the screen gives none
+};
+enum { kGlassWaiting = 16 };
+static pthread_mutex_t g_glass_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_glass_changed = PTHREAD_COND_INITIALIZER;
+static struct Glass g_glass[kGlassWaiting];  // a ring: g_glass_count from g_glass_first
+static int g_glass_first, g_glass_count, g_glass_started;
+
+// When the fence signalled, CLOCK_MONOTONIC nanoseconds: 0 where it has not or does not say.
+static int64_t fence_time(int fd) {
+  struct sync_fence_info fences[8];
+  struct sync_file_info info;
+  memset(&info, 0, sizeof info);
+  if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status != 1) return 0;  // how many, first
+  if (!info.num_fences || info.num_fences > sizeof fences / sizeof fences[0]) return 0;
+  memset(fences, 0, sizeof fences);
+  info.sync_fence_info = (uint64_t)(uintptr_t)fences;
+  if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0) return 0;
+  int64_t t = 0;
+  for (uint32_t i = 0; i < info.num_fences; ++i)
+    if ((int64_t)fences[i].timestamp_ns > t) t = (int64_t)fences[i].timestamp_ns;
+  return t;
+}
+
+static void* glass_main(void* arg) {
+  (void)arg;
+  pthread_setname_np(pthread_self(), "display-glass");
+  for (;;) {
+    pthread_mutex_lock(&g_glass_lock);
+    while (!g_glass_count) pthread_cond_wait(&g_glass_changed, &g_glass_lock);
+    struct Glass frame = g_glass[g_glass_first];
+    g_glass_first = (g_glass_first + 1) % kGlassWaiting;
+    --g_glass_count;
+    pthread_mutex_unlock(&g_glass_lock);
+    int64_t glass_ns = 0;
+    if (frame.fence >= 0) {
+      struct pollfd p = {frame.fence, POLLIN, 0};
+      int ready;
+      do ready = poll(&p, 1, 100);
+      while (ready < 0 && errno == EINTR);
+      if (ready > 0 && (p.revents & POLLIN)) glass_ns = fence_time(frame.fence);
+      close(frame.fence);
+    }
+    // With no time of the panel's, the frame was shown all the same: the host says so with none.
+    int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
+    if (lead_ns > 100000000LL) lead_ns = 0;
+    struct DisplayPacket packet = {kDisplayOnGlass, frame.seq, (uint32_t)glass_ns, (uint32_t)(glass_ns >> 32),
+                                   (uint32_t)lead_ns};
+    pthread_mutex_lock(&g_client_lock);
+    if (frame.generation == g_generation && g_client >= 0) {
+      ssize_t sent;
+      do sent = send(g_client, &packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
+      while (sent < 0 && errno == EINTR);
+      // A full socket loses this frame's time, no more: the next frame's tells the host again.
+      if (sent != (ssize_t)sizeof packet && !(sent < 0 && errno == EAGAIN)) shutdown(g_client, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&g_client_lock);
+  }
+  return NULL;
+}
+
+// Takes the fence. A frame more than the thread can hold loses its time (the oldest waiting).
+static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence) {
+  pthread_mutex_lock(&g_glass_lock);
+  if (!g_glass_started) {
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    g_glass_started = pthread_create(&t, &attr, glass_main, NULL) == 0;
+    pthread_attr_destroy(&attr);
+  }
+  if (!g_glass_started) {
+    pthread_mutex_unlock(&g_glass_lock);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  if (g_glass_count == kGlassWaiting) {
+    if (g_glass[g_glass_first].fence >= 0) close(g_glass[g_glass_first].fence);
+    g_glass_first = (g_glass_first + 1) % kGlassWaiting;
+    --g_glass_count;
+  }
+  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){generation, seq, latch_ns, fence};
+  pthread_cond_signal(&g_glass_changed);
+  pthread_mutex_unlock(&g_glass_lock);
+}
+
 // A transaction's end: the frame it replaced is off the screen once its release fence
-// signals. The context is the frame replaced.
+// signals. The context is the frame replaced, and the frame itself where the host asks when it
+// is on the glass.
 struct Shown {
   uint32_t generation;
   uint32_t replaced_seq;
   int replaced;
+  uint32_t seq;
+  int timed;            // the host asks when frame `seq` is on the glass
   struct Layer* layer;  // held
 };
 
@@ -475,6 +575,14 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   if (shown->replaced) {
     int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
     release_frame(shown->generation, shown->replaced_seq, fence, 0);
+  }
+  if (shown->timed) {
+    // A frame SurfaceFlinger never took (a later one replaced it first) has no latch time,
+    // and was never on the glass.
+    const int64_t latch_ns = ASurfaceTransactionStats_getLatchTime(stats);
+    const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
+    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence);
+    else if (fence >= 0) close(fence);
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
@@ -663,15 +771,18 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     pthread_mutex_unlock(&g_pace);
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
+    const int timed = (flags & kDisplayGlassTime) != 0;
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
-      if (!g_on_screen || g_hidden) {  // the first frame, or the first since the host hid the layer
+      if (!g_on_screen || g_hidden || timed) {  // first frame, after hide, or host asked for glass time
         struct Shown* shown = calloc(1, sizeof *shown);
         if (shown) {
           shown->generation = g_generation;
+          shown->seq = seq;
+          shown->timed = timed;
           shown->layer = g_layer;
           ++g_layer->holds;
           ASurfaceTransaction_setOnComplete(t, shown, on_complete);
@@ -683,6 +794,8 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       shown->generation = g_generation;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
+      shown->seq = seq;
+      shown->timed = timed;
       shown->layer = g_layer;
       ++g_layer->holds;
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
@@ -1039,7 +1152,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
         struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
+                                .layer = g_layer};
         ++g_layer->holds;
         ASurfaceTransaction_setOnComplete(t, shown, on_complete);
       }

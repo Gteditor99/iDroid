@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,7 @@
 #include "lock.h"
 #include "log.h"
 #include "sysprof.h"
+#include "touch_latency.h"
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
@@ -1671,6 +1673,89 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
        (unsigned long long)e.name, (unsigned long long)e.value);
 }
 
+// Touch-to-swap and touch-to-present latency measurement (--log frames).
+// Zero overhead when no touches are in flight.
+TouchLatency g_touch_latency;
+std::mutex g_touch_present_lock;
+std::condition_variable g_touch_present_cv;
+bool g_touch_present_started = false;
+bool g_touch_present_untold = false;
+
+void log_touch_summary(const TouchLatency::Summary& summary) {
+  if (!summary.valid) return;
+  char line[256];
+  if (TouchLatency::format_summary(summary, line, sizeof line) > 0) logf("%s", line);
+}
+
+void touch_latency_present(uint32_t swap_id, uint64_t glass_ns) {
+  if (!g_touch_latency.has_awaiting()) return;
+  TouchLatency::Sample sample{};
+  TouchLatency::Summary summary{};
+  g_touch_latency.on_present(swap_id, glass_ns, &sample, &summary);
+  if (sample.valid) {
+    char line[256];
+    if (TouchLatency::format_sample(sample, line, sizeof line) > 0) logf("%s", line);
+  }
+  log_touch_summary(summary);
+}
+
+void* carry_touch_presents(void*) {
+  pthread_setname_np(pthread_self(), "touch-present");
+  int link = -1;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> hold(g_touch_present_lock);
+      g_touch_present_cv.wait(hold, [] { return g_touch_latency.has_awaiting(); });
+    }
+    while (g_touch_latency.has_awaiting()) {
+      gpu::Shown shown[gpulink::kShownMax];
+      const int n = gpu::shown(&link, shown, static_cast<int>(gpulink::kShownMax), 200);
+      if (n < 0) {
+        if (link >= 0) close(link);
+        link = -1;
+        if (n == -2) {
+          {
+            std::lock_guard<std::mutex> hold(g_touch_present_lock);
+            g_touch_present_untold = true;
+          }
+          g_touch_latency.clear_awaiting();
+          return nullptr;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        continue;
+      }
+      for (int i = 0; i < n; ++i) touch_latency_present(shown[i].swap, shown[i].glass_ns);
+    }
+  }
+  return nullptr;
+}
+
+void wake_touch_presents() {
+  if (!gpu::hosted() || gpu::kept_from_here()) return;
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> hold(g_touch_present_lock);
+    if (g_touch_present_untold) return;
+    if (!g_touch_present_started) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, carry_touch_presents, nullptr) != 0) {
+        g_touch_present_untold = true;
+        return;
+      }
+      pthread_detach(thread);
+      g_touch_present_started = true;
+    }
+    notify = true;
+  }
+  if (notify) g_touch_present_cv.notify_one();
+}
+
+void touch_latency_touch(uint64_t touch_ns, uint64_t delivered_ns, uint32_t phase) {
+  TouchLatency::Summary summary{};
+  g_touch_latency.on_touch(touch_ns, delivered_ns, phase, &summary);
+  log_touch_summary(summary);
+}
+
 // A null swap is the CPU-only path (synchronous or composed). Return true when
 // the host copied the picture, with any signals it already posted removed from
 // the swap.
@@ -1680,11 +1765,13 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  const uint32_t report_swap = (log_on(Log::kFrames) && g_touch_latency.needs_present()) ? swap_id : 0;
   Result result = Result::Separate;
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
-    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
+                               report_swap);
     if (result == Result::WaitFailed) wait_failed(swap_id, w);
     if (result == Result::Released) {
       swap->signals.clear();
@@ -1714,12 +1801,15 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, report_swap);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  if (!on_host) {
+    hostlink::changed();
+    if (g_touch_latency.has_awaiting()) touch_latency_present(swap_id, 0);
+  }
   return copied;
 }
 
@@ -2012,6 +2102,11 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
+      if (log_on(Log::kFrames) && g_touch_latency.has_pending()) {
+        TouchLatency::Summary summary{};
+        g_touch_latency.on_swap(0, frames_now_ns(), &summary);
+        log_touch_summary(summary);
+      }
       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
@@ -2020,6 +2115,11 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
+      if (log_on(Log::kFrames) && g_touch_latency.has_pending()) {
+        TouchLatency::Summary summary{};
+        g_touch_latency.on_swap(0, frames_now_ns(), &summary);
+        log_touch_summary(summary);
+      }
       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
@@ -2042,6 +2142,12 @@ void swap_end(Swap swap) {
     }
   }
   swap.queued_ns = frames_now_ns();
+  TouchLatency::Summary touch_summary{};
+  bool wake_presents = false;
+  if (log_on(Log::kFrames) && g_touch_latency.has_pending()) {
+    const uint32_t track_id = gpu::hosted() && !gpu::kept_from_here() ? swap.id : 0;
+    wake_presents = g_touch_latency.on_swap(track_id, swap.queued_ns, &touch_summary);
+  }
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
   // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
   // Only coalesce when the incoming swap is also eventless so an evented swap's
@@ -2059,6 +2165,8 @@ void swap_end(Swap swap) {
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
+  if (wake_presents) wake_touch_presents();
+  log_touch_summary(touch_summary);
   release_swaps(dropped);
 }
 
@@ -2142,6 +2250,11 @@ void reset_after_fork() {
     g_dt_root = g_battery = -1;
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
+  new (&g_touch_latency) TouchLatency();
+  new (&g_touch_present_lock) std::mutex();
+  new (&g_touch_present_cv) std::condition_variable();
+  g_touch_present_started = false;
+  g_touch_present_untold = false;
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
@@ -2394,7 +2507,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   } __attribute__((packed));
   Element q[6] = {};
   HidEventHeader head{};
-  const bool trace_move = phase == 1 && log_on(Log::kFrames);
+  const bool trace_frames = log_on(Log::kFrames);
+  const bool trace_move = phase == 1 && trace_frames;
   const uint64_t arrived = trace_move ? commpage::absolute_time() : 0;
   head.timestamp = mach_time_of(d.input_time, time_ns);
   if (trace_move) touches_note(arrived, head.timestamp);
@@ -2449,6 +2563,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
   hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  if (trace_frames) touch_latency_touch(time_ns, now_ns(), phase);
 }
 
 // Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
