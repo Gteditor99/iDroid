@@ -283,11 +283,12 @@ final class Kernel {
         }
         try {
             LogShare.beforeBoot(home);
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder kb = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (!Gpu.SPIN) kb.environment().put("IDROID_GPU_SPIN", "0");
+            process = kb.start();
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();
                 boot.child = process;

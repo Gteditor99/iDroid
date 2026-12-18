@@ -16,6 +16,7 @@
 // host process exits.
 #pragma once
 
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -48,6 +49,16 @@ inline constexpr uint32_t kShmReqFrame = 1u << 1;
 
 inline constexpr uint64_t kShmClientSpinNs = 100000;   // 100 us
 inline constexpr uint64_t kShmServerSpinNs = 80000;    // 80 us
+
+// IDROID_GPU_SPIN=0 in the environment turns both spins off (futex waits only), to
+// measure what the spin costs in heat against what it saves in delay.
+inline bool shm_spin_allowed() {
+  static const bool allowed = [] {
+    const char* v = getenv("IDROID_GPU_SPIN");
+    return !(v && v[0] == '0');
+  }();
+  return allowed;
+}
 inline constexpr uint64_t kShmActiveNs = 25000000;     // 25 ms (~40+ fps)
 inline constexpr long kShmPeerCheckNs = 200000000;     // 200 ms liveness check on long calls
 
@@ -194,7 +205,7 @@ inline bool shm_call(ShmChannel* ch, int fd, uint32_t& seq, uint64_t frame_ns,
     uint32_t val = ch->rep_seq.load(std::memory_order_acquire);
     const int32_t peer_cpu = ch->srv_cpu.load(std::memory_order_relaxed);
     const bool diff_cpu = my_cpu >= 0 && peer_cpu >= 0 && my_cpu != peer_cpu;
-    if (val == seq && spin_ns > 0 && active && diff_cpu) {
+    if (val == seq && spin_ns > 0 && active && diff_cpu && shm_spin_allowed()) {
       const uint64_t limit = shm_now_ns() + spin_ns;
       while ((val = ch->rep_seq.load(std::memory_order_acquire)) == seq) {
         if (shm_now_ns() >= limit) break;
@@ -241,7 +252,7 @@ inline bool shm_recv_req(ShmChannel* ch, int fd, uint32_t& seq, uint64_t& last_r
     const bool active = last_req_ns != 0 && now >= last_req_ns && (now - last_req_ns) <= kShmActiveNs;
     const int32_t peer_cpu = ch->cli_cpu.load(std::memory_order_relaxed);
     const bool diff_cpu = my_cpu >= 0 && peer_cpu >= 0 && my_cpu != peer_cpu;
-    if (spin_ns > 0 && active && diff_cpu && spin_next) {
+    if (spin_ns > 0 && active && diff_cpu && spin_next && shm_spin_allowed()) {
       const uint64_t limit = now + spin_ns;
       while ((val = ch->req_seq.load(std::memory_order_acquire)) == seq) {
         if (shm_now_ns() >= limit) break;

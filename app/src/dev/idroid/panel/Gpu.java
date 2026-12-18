@@ -39,6 +39,8 @@ final class Gpu {
     private static final String MAC_BUNDLE = "assets/gpu-mac/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
+    /** Whether ikernel and gpu-host may spin briefly for each other's GPU calls (kernel/gpu_shm.h). */
+    static final boolean SPIN = true;
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
@@ -564,6 +566,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+        if (!SPIN) b.environment().put("IDROID_GPU_SPIN", "0");
         return b.start();
     }
 
