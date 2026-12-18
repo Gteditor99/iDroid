@@ -32,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -42,6 +43,7 @@
 
 #include "display_gate.hpp"
 #include "display_link.h"
+#include "swap_images.hpp"
 
 class DisplayOut {
  public:
@@ -73,11 +75,49 @@ class DisplayOut {
   }
 
   // A second's count, for the log: frames sent, and since the start. A present shows the
-  // layer again.
-  void note_presented() {
+  // layer again. `swap`, where nonzero, is the id of the swap the present is of: the frame the
+  // present makes is the swap's, and take_shown tells of the swap once that frame is on the glass.
+  // `not_before_ns`, where nonzero, is the time the screen is not to show that frame before
+  // (CLOCK_MONOTONIC).
+  void note_presented(uint32_t swap, uint64_t not_before_ns = 0) {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
     hidden_ = false;
+    if (swap) presents_.posted(swap, mono_ns(), not_before_ns);
+  }
+
+  // The present of `swap` makes no frame (the device refused it).
+  void forget_presented(uint32_t swap) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (swap) presents_.refused(swap);
+  }
+
+  // The present of `swap` saw its picture drawn: no frame queued from now on is an earlier
+  // present's (swap_images.hpp).
+  void note_drawn(uint32_t swap) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (swap) presents_.drawn(swap, mono_ns());
+  }
+
+  // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
+  // 0 where the app that shows it does not tell) and how long before that the screen's
+  // compositor took it (0: not known).
+  struct Shown {
+    uint32_t swap;
+    uint64_t glass_ns, lead_ns;
+  };
+
+  // Waits up to `timeout_ms` for swaps shown that no one has been told of, and gives up to `max`
+  // of them, oldest first: how many.
+  int take_shown(Shown* out, int max, uint64_t timeout_ms) {
+    std::unique_lock<std::mutex> hold(lock_);
+    shown_changed_.wait_for(hold, std::chrono::milliseconds(timeout_ms), [&] { return !shown_.empty(); });
+    int n = 0;
+    for (; n < max && !shown_.empty(); ++n) {
+      out[n] = shown_.front();
+      shown_.pop_front();
+    }
+    return n;
   }
 
   // The layer hides until the next present: the screen is the panel link's (a picture the CPU
@@ -167,6 +207,18 @@ class DisplayOut {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
+  static int64_t mono_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
+
+  void shown_locked(const Shown& shown) {
+    shown_.push_back(shown);
+    if (shown_.size() > kShownKept) shown_.pop_front();  // no one asks
+    shown_changed_.notify_all();
+  }
+
   void reset_counts_locked(double since) {
     since_ = since;
     frames_ = presented_ = released_ = dropped_ = waited_ = 0;
@@ -237,6 +289,12 @@ class DisplayOut {
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
     }
+    // The swap whose present made the image, by when the device queued it (CLOCK_MONOTONIC).
+    int64_t queued_ns = 0;
+    AImage_getTimestamp(image, &queued_ns);
+    uint64_t not_before_ns = 0;
+    bool sure = false;
+    const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
     // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
     // wait here and publish without a fence only once the fence has signalled.
     if (panvk_ && fence >= 0) {
@@ -280,10 +338,17 @@ class DisplayOut {
       if (ok) sent_.insert(id);
     }
     const uint32_t seq = ++seq_;
+    const bool awaited = swap && tells_glass_times_;
+    // The frame's time goes ahead of it, to an app that keeps frames to their times.
+    if (ok && not_before_ns && paces_frames_) {
+      DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
+                         static_cast<uint32_t>(not_before_ns >> 32), 0};
+      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+    }
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
-                             (release_fences_ ? kDisplayReleaseFences : 0u)};
+                             (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u)};
       iovec iov = {&p, sizeof p};
       msghdr msg = {};
       msg.msg_iov = &iov;
@@ -309,6 +374,11 @@ class DisplayOut {
     }
     if (fence >= 0) close(fence);
     held_[seq] = image;
+    if (awaited) {
+      if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure)) shown_locked({unseen, 0, 0});
+    } else if (swap) {
+      shown_locked({swap, 0, 0});
+    }
     ++frames_;
     const double t = now();
     if (!since_) since_ = t;
@@ -396,6 +466,12 @@ class DisplayOut {
             image_released_.notify_one();
             ++released_;
           }
+        } else if (p.magic == kDisplayOnGlass) {
+          bool timed = false;
+          if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed)) {
+            if (timed) shown_locked({swap, static_cast<uint64_t>(p.c) << 32 | p.b, p.d});
+            else shown_locked({swap, 0, 0});
+          }
         } else if (p.magic == kDisplayShowing) {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
           const bool compatible = p.c == kDisplayVersion;
@@ -403,6 +479,8 @@ class DisplayOut {
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
+          tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
+          paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
           // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
           if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
@@ -430,6 +508,9 @@ class DisplayOut {
         hidden_by_app_ = false;
         release_fences_ = false;
         display_period_ns_.store(0, std::memory_order_relaxed);
+        tells_glass_times_ = false;
+        paces_frames_ = false;
+        frame_swaps_.clear();
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
@@ -478,6 +559,8 @@ class DisplayOut {
   bool showing_ = false;
   bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
+  bool tells_glass_times_ = false;  // the app says when a frame is on the glass ('IDPT')
+  bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
   std::set<uint64_t> sent_;          // the buffers this link's app knows
@@ -485,6 +568,11 @@ class DisplayOut {
   uint64_t next_fallback_id_ = 1;
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
+  static constexpr size_t kShownKept = 64;
+  SwapImages presents_;
+  FrameSwaps frame_swaps_;
+  std::deque<Shown> shown_;
+  std::condition_variable shown_changed_;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
 };

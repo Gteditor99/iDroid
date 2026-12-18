@@ -462,6 +462,47 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, which replaces the host's `-v` for that boot.
 
+## Frame timing
+
+A frame's way from Core Animation's beat to the glass crosses two compositors, and takes
+about one refresh at 60 Hz: backboardd's render thread, the host's translation, the GPU
+(10 ms and more for a screen of blurs on a phone's GPU), the draw into the display's image,
+and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
+
+- **The beat is the screen's.** The app reports when each frame reached the glass
+  (`kernel/display_link.h`, 'IDPT': the present fence's time, and the lead SurfaceFlinger
+  took the frame by). ikernel answers IOMobileFramebuffer's frame info with those times
+  less the lead (`kernel/iokit.cpp`, `frame_info_tell`), and Core Animation keeps its beat
+  by them, so a beat falls where SurfaceFlinger takes a frame and not somewhere in the
+  refresh. `--glass-lead US` moves that phase for experiments.
+- **Each picture is kept to its refresh** (`kernel/frame_pace.h`). Left to itself, a way
+  of about one refresh puts one picture just before SurfaceFlinger takes them and the next
+  just after: two in one refresh, the first never seen, and none in the next. Each swap says
+  which refresh it is for (its requested presentation time); the host sends that time ahead
+  of the frame ('IDTM') and the app gives it to SurfaceFlinger as the transaction's desired
+  present time, so a picture that is early waits for its refresh. How many refreshes after
+  the one asked for a picture is shown follows what the way takes: more at once when a
+  picture is sent too late for its refresh, fewer only after seconds without that, and never
+  more than two sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz,
+  none at 50 Hz or slower).
+  `ikernel --no-frame-pace` shows every picture as soon as it can be; `--log frames` prints
+  each swap's `frame pace:` line.
+- **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
+  layer's place, order and visibility and the cursor's go to SurfaceFlinger only when they
+  change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work
+  is still going, leaving the display to wait for its fence, so a frame has until the
+  display's deadline rather than the compositor's wake-up some milliseconds before it.
+
+Each side says what it does, so an ikernel, a host and an app of different builds still show
+frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A
+host from before the swap's id and time refuses a swap that carries them, and is asked again
+without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported to iOS with no
+time, as the panel link's are, so the beat runs as it did before. And the host gives a frame
+its swap's time, and tells the screen's time of it, only where it knows whose the image is
+(`gpu/host/swap_images.hpp`): one that more than one present may have made (a present's wait
+gave up, or the image was queued after the next present was posted) goes to the screen with no
+time, and the earliest swap it may be of is reported with none, in its frame's turn.
+
 ## Finding out what happens
 
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's
