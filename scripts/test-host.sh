@@ -61,6 +61,7 @@ HOST_TESTS="
   sysctltest
   framehinttest
   frametracetest
+  framepacetest
   swapimagestest
   touchlatencytest
   sysproftest
@@ -196,6 +197,7 @@ if [ -x "$CXX" ]; then
   link_test sysctltest     tests/host/sysctltest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test frametracetest tests/host/frametracetest.cpp
+  link_test framepacetest  tests/host/framepacetest.cpp
   link_test swapimagestest tests/host/swapimagestest.cpp
   link_test touchlatencytest tests/host/touchlatencytest.cpp
   link_test sysproftest    tests/host/sysproftest.cpp kernel/sysprof.cpp
@@ -323,6 +325,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/frametracetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/frametracetest.cpp -o build/host/frametracetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/framepacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/framepacetest.cpp -o build/host/framepacetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/swapimagestest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

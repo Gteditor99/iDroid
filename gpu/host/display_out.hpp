@@ -295,7 +295,6 @@ class DisplayOut {
     uint64_t not_before_ns = 0;
     bool sure = false;
     const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
-    (void)not_before_ns;
     // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
     // wait here and publish without a fence only once the fence has signalled.
     if (panvk_ && fence >= 0) {
@@ -340,6 +339,12 @@ class DisplayOut {
     }
     const uint32_t seq = ++seq_;
     const bool awaited = swap && tells_glass_times_;
+    // The frame's time goes ahead of it, to an app that keeps frames to their times.
+    if (ok && not_before_ns && paces_frames_) {
+      DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
+                         static_cast<uint32_t>(not_before_ns >> 32), 0};
+      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+    }
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
                          (fence >= 0 ? kDisplayAcquireFence : 0u) |
@@ -475,6 +480,7 @@ class DisplayOut {
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
           tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
+          paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
           // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
           if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
@@ -503,6 +509,7 @@ class DisplayOut {
         release_fences_ = false;
         display_period_ns_.store(0, std::memory_order_relaxed);
         tells_glass_times_ = false;
+        paces_frames_ = false;
         frame_swaps_.clear();
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
@@ -553,6 +560,7 @@ class DisplayOut {
   bool hidden_by_app_ = false;  // compatible app explicitly sent kDisplayShowing(0)
   bool release_fences_ = false;
   bool tells_glass_times_ = false;  // the app says when a frame is on the glass ('IDPT')
+  bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
   std::set<uint64_t> sent_;          // the buffers this link's app knows
