@@ -17,6 +17,16 @@ namespace idroid::memobj {
 // Creates the shared table (first process, before any fork).
 void init();
 
+// Internal shared backing memfd inherited across forks; protected from guest close/dup2.
+inline std::atomic<int> g_arena_fd{-1};
+inline bool is_internal_fd(int fd) {
+  int afd = g_arena_fd.load(std::memory_order_relaxed);
+  return afd >= 0 && fd == afd;
+}
+
+// Waits for any in-flight background collection pass to finish (used by host tests).
+void wait_for_collect();
+
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
 // send right name in *name.
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
@@ -90,6 +100,9 @@ void on_unmap(uint64_t addr, uint64_t len);
 // [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
 // writable (region_notes.h).
 void note_region(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous RW memory (vm::map_anon / bsd mmap) tracked for
+// fast make_entry without scanning /proc/self/maps; does not alter mach_vm_region splitting.
+void note_anon_rw(uint64_t addr, uint64_t len);
 // Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
 void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);

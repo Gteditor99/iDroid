@@ -411,6 +411,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     return 3;
   }
   mark(addr, len, true);
+  if (prot == (PROT_READ | PROT_WRITE)) memobj::note_anon_rw(addr, len);
   memobj::bump_maps_gen();
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,

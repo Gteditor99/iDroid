@@ -25,6 +25,7 @@
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "memobj.h"
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
@@ -235,7 +236,8 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   if (fd < 0 || fd == self_dir_fd || fd == kLogFd) return true;
   if (target == caller) {
     return is_open_receiver(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
-           kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
+           memobj::is_internal_fd(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
+           wifi::is_internal_fd(fd);
   }
   return fd >= fileport::kPrivate;
 }
