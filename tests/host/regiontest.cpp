@@ -421,6 +421,41 @@ int main() {
   test_reader();
   test_parse_and_procmap_query();
   test_entry_maps();
+  {
+    // Verify mark_mapped_entries_ex parses both /memfd:ikernel-memobj (filtering by inode)
+    // and /.ikernel-shm/mem-<id> across arbitrary short reads and EINTR.
+    const std::string text =
+        "100000000-100004000 r-xp 00000000 fe:01 111    /usr/lib/dyld\n"
+        "200000000-200010000 rw-s 00040000 00:01 98765  /memfd:ikernel-memobj (deleted)\n"
+        "200020000-200024000 rw-s 00080000 00:01 54321  /memfd:ikernel-memobj (deleted)\n"
+        "200030000-200038000 r--p 00100000 00:01 98765  /memfd:ikernel-memobj (deleted)\n"
+        "200040000-200044000 rw-s 00000000 fe:01 222    /data/.ikernel-shm/mem-42\n";
+    bool ok = true;
+    for (size_t step : {size_t{1}, size_t{7}, size_t{31}, size_t{4096}}) {
+      bool mapped[128] = {};
+      std::vector<std::pair<uint64_t, uint64_t>> ranges;
+      size_t pos = 0;
+      int calls = 0;
+      bool done = mark_mapped_entries_ex(
+          mapped, 98765,
+          [&](char* buf, size_t cap) -> ssize_t {
+            if ((++calls % 5) == 0) {
+              errno = EINTR;
+              return -1;
+            }
+            if (pos >= text.size()) return 0;
+            size_t n = std::min({cap, step, text.size() - pos});
+            memcpy(buf, text.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+          },
+          [&](uint64_t flo, uint64_t fhi) { ranges.push_back({flo, fhi}); });
+      ok = ok && done && mapped[42] && !mapped[1] && ranges.size() == 2 &&
+           ranges[0] == std::make_pair(uint64_t{0x40000}, uint64_t{0x50000}) &&
+           ranges[1] == std::make_pair(uint64_t{0x100000}, uint64_t{0x108000});
+    }
+    check(ok, "mark_mapped_entries_ex parses arena memfd ranges and file entries across short reads");
+  }
   test_notes();
   test_threads();
   printf("regiontest: %s\n", g_fails ? "FAILED" : "all ok");

@@ -77,7 +77,8 @@ int host_pids(int32_t* out, int cap) {
 
 namespace ipc {
 static std::atomic<int> g_self_task{1};
-static uint64_t g_port_entry[1024];
+static constexpr uint32_t kPortCap = 16384;
+static uint64_t g_port_entry[kPortCap];
 static std::atomic<uint32_t> g_next_port{1};
 
 int current_task() { return g_self_task.load(std::memory_order_relaxed); }
@@ -86,18 +87,18 @@ int32_t pid_of_task(int task) { return task > 0 ? static_cast<int32_t>(getpid())
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   (void)kind;
   uint32_t p = g_next_port.fetch_add(1, std::memory_order_relaxed);
-  if (p < 1024) g_port_entry[p] = data;
+  if (p < kPortCap) g_port_entry[p] = data;
   return p;
 }
 
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
-  if (name == 0 || name >= 1024 || g_port_entry[name] == 0) return mig::Kobj::kNone;
+  if (name == 0 || name >= kPortCap || g_port_entry[name] == 0) return mig::Kobj::kNone;
   if (data) *data = g_port_entry[name];
   return mig::Kobj::kMemEntry;
 }
 
 int port_deallocate(uint32_t name) {
-  if (name > 0 && name < 1024 && g_port_entry[name]) {
+  if (name > 0 && name < kPortCap && g_port_entry[name]) {
     uint64_t idx = g_port_entry[name];
     g_port_entry[name] = 0;
     memobj::port_gone(idx);
@@ -1180,11 +1181,15 @@ int main() {
           "handoff: make_entry succeeds");
     uint64_t eid = 0;
     ipc::kobject_of(entry_port, &eid);
+    const int arena_fd = memobj::g_arena_fd.load(std::memory_order_acquire);
+    check(arena_fd >= 0 && memobj::is_internal_fd(arena_fd),
+          "handoff: shared memfd arena is active and marked internal");
     char backing_path[path::kMax + 64];
     snprintf(backing_path, sizeof backing_path, "%s/mem-%llu", path::shm_dir(),
              static_cast<unsigned long long>(eid));
     struct stat st_before {};
-    check(stat(backing_path, &st_before) == 0, "handoff: original backing file exists");
+    check(stat(backing_path, &st_before) != 0 && errno == ENOENT,
+          "handoff: arena entry creates no disk file in shm_dir");
     // Drop the entry port so eid is a zero-port collection candidate while owner_va stays mapped.
     memobj::port_gone(eid);
 
@@ -1212,8 +1217,8 @@ int main() {
       return 0;
     };
 
-    // Launch a collector thread that allocates until it hits the collection threshold and pauses
-    // inside scan_mapped_entries().
+    // Launch a worker thread that allocates until it hits the collection threshold and triggers
+    // the collector, which pauses inside scan_mapped_entries().
     pthread_t col_th;
     auto col_fn = +[](void*) -> void* {
       std::vector<uint64_t> tmp_eids;
@@ -1232,6 +1237,7 @@ int main() {
         }
       }
       for (uint64_t teid : tmp_eids) memobj::port_gone(teid);
+      memobj::wait_for_collect();
       pthread_mutex_lock(&hook_mu);
       worker_done = true;
       pthread_cond_broadcast(&hook_cv);
@@ -1271,14 +1277,10 @@ int main() {
       vm::release(owner_va, len);
     }
     pthread_join(col_th, nullptr);
+    memobj::wait_for_collect();
     proc::g_host_pids_hook = nullptr;
 
-    struct stat st_after {};
-    check(stat(backing_path, &st_after) == 0 && st_after.st_dev == st_before.st_dev &&
-              st_after.st_ino == st_before.st_ino,
-          "handoff: original backing file inode survived missed-map collection");
-
-    // Verify eid stayed registered and its backing file can still be reopened via peer_va.
+    // Verify eid stayed registered and its arena backing can still be reopened via peer_va.
     uint32_t reopen_port = 0;
     uint64_t reopen_size = len;
     check(memobj::make_entry(&reopen_size, peer_va, PROT_READ | PROT_WRITE, 0, &reopen_port) == 0 &&
@@ -1295,6 +1297,253 @@ int main() {
     memobj::port_gone(reopen_eid);
     vm::release(peer_va, len);
     vm::release(peer2_va, len);
+  }
+
+  // 13. Shared memfd arena isolation: mapping past an entry's end must zero-fill the tail
+  //     without bleeding into adjacent arena entries (locally and remotely), and reclaimed
+  //     arena extents must be zeroed (FALLOC_FL_PUNCH_HOLE) before reuse.
+  {
+    const uint64_t va_a = 0x403000000ull;
+    const uint64_t va_b = 0x403010000ull;
+    const uint64_t va_over = 0x403020000ull;
+    const uint64_t va_c = 0x403040000ull;
+    uint64_t sz_a = vm::kPage, sz_b = vm::kPage;
+    uint32_t port_a = 0, port_b = 0;
+    check(memobj::make_entry(&sz_a, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &port_a) == 0 &&
+              memobj::make_entry(&sz_b, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &port_b) == 0,
+          "arena isolation: create two adjacent NAMED_CREATE entries");
+    uint64_t eid_a = 0, eid_b = 0;
+    ipc::kobject_of(port_a, &eid_a);
+    ipc::kobject_of(port_b, &eid_b);
+    uint64_t ma = va_a, mb = va_b;
+    check(memobj::map_entry(eid_a, &ma, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0 &&
+              memobj::map_entry(eid_b, &mb, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "arena isolation: map entries A and B");
+    memset(reinterpret_cast<void*>(va_a), 0xAA, vm::kPage);
+    memset(reinterpret_cast<void*>(va_b), 0xBB, vm::kPage);
+
+    // Oversized local mapping of A (2 pages on a 1-page entry): page 0 sees A, page 1 is zero
+    // and writes to page 1 do not touch B.
+    uint64_t mo = va_over;
+    check(memobj::map_entry(eid_a, &mo, 2 * vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "arena isolation: oversized local map of A succeeds");
+    auto* po = reinterpret_cast<volatile uint8_t*>(va_over);
+    auto* pb = reinterpret_cast<volatile uint8_t*>(va_b);
+    bool tail_zero = true;
+    for (uint64_t o = 0; o < vm::kPage; ++o) {
+      if (po[vm::kPage + o] != 0) {
+        tail_zero = false;
+        break;
+      }
+    }
+    po[vm::kPage + 16] = 0xCC;
+    check(po[0] == 0xAA && tail_zero && pb[16] == 0xBB,
+          "arena isolation: oversized local tail reads zero and never aliases neighbor B");
+
+    // Oversized remote mapping of A: page 1 reads zero and never touches B.
+    uint64_t rva = 0;
+    check(memobj::map_entry_remote(1, eid_a, &rva, 2 * vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0 &&
+              memobj::on_remote_fault(rva),
+          "arena isolation: oversized remote map of A realizes");
+    auto* pr = reinterpret_cast<volatile uint8_t*>(rva);
+    check(pr[0] == 0xAA && pr[vm::kPage] == 0 && pr[vm::kPage + 16] == 0 && pb[16] == 0xBB,
+          "arena isolation: oversized remote tail reads zero and isolates neighbor B");
+
+    unmap_backing(rva, 2 * vm::kPage);
+    vm::release(va_over, 2 * vm::kPage);
+    vm::release(va_a, vm::kPage);
+    ipc::port_deallocate(port_a);
+
+    // Force reclaim of A (plus transient entries) and verify a fresh NAMED_CREATE entry reads zero.
+    for (int i = 0; i < 1200; ++i) {
+      uint64_t tsz = vm::kPage;
+      uint32_t tp = 0;
+      if (memobj::make_entry(&tsz, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &tp) == 0)
+        ipc::port_deallocate(tp);
+    }
+    memobj::wait_for_collect();
+    uint64_t sz_c = vm::kPage;
+    uint32_t port_c = 0;
+    check(memobj::make_entry(&sz_c, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &port_c) == 0,
+          "arena isolation: allocate entry C after collection");
+    uint64_t eid_c = 0;
+    ipc::kobject_of(port_c, &eid_c);
+    uint64_t mc = va_c;
+    check(memobj::map_entry(eid_c, &mc, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "arena isolation: map entry C");
+    auto* pc = reinterpret_cast<const uint8_t*>(va_c);
+    bool c_zero = true;
+    for (uint64_t o = 0; o < vm::kPage; ++o) {
+      if (pc[o] != 0) {
+        c_zero = false;
+        break;
+      }
+    }
+    check(c_zero && pb[16] == 0xBB,
+          "arena isolation: reused arena extent is zero-filled and live neighbor B intact");
+    vm::release(va_c, vm::kPage);
+    vm::release(va_b, vm::kPage);
+    ipc::port_deallocate(port_c);
+    ipc::port_deallocate(port_b);
+  }
+
+  // 14. Split-preserving note_anon_rw fast path and exact invalidation on protect / unmap.
+  {
+    const uint64_t base = 0x403100000ull;
+    const uint64_t peer = 0x403140000ull;
+    const uint64_t total = 8 * vm::kPage;
+    if (mmap(reinterpret_cast<void*>(base), total, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap anon_rw test failed");
+    for (int pg = 0; pg < 8; ++pg) {
+      memset(reinterpret_cast<void*>(base + pg * vm::kPage), 0x30 + pg, vm::kPage);
+    }
+    memobj::note_anon_rw(base, total);
+
+    // Carve interior page 2 via make_entry (splits [0..8) into [0..2) and [3..8)).
+    uint64_t sz2 = vm::kPage;
+    uint32_t port2 = 0;
+    check(memobj::make_entry(&sz2, base + 2 * vm::kPage, PROT_READ | PROT_WRITE, 0, &port2) == 0 &&
+              port2 != 0,
+          "anon_rw: interior slice make_entry succeeds via fast path");
+    uint64_t eid2 = 0;
+    ipc::kobject_of(port2, &eid2);
+    uint64_t mp = peer;
+    check(memobj::map_entry(eid2, &mp, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "anon_rw: map interior slice in peer");
+    auto* p2_owner = reinterpret_cast<volatile uint8_t*>(base + 2 * vm::kPage);
+    auto* p2_peer = reinterpret_cast<volatile uint8_t*>(peer);
+    check(p2_peer[0] == 0x32, "anon_rw: peer sees initial bytes of interior slice");
+    p2_peer[7] = 0xE1;
+    check(p2_owner[7] == 0xE1, "anon_rw: owner observes peer write on shared interior slice");
+
+    // Protect page 4 to RX via on_protect + mprotect: must carve page 4 out of anon_rw so
+    // make_entry inspects real host protection and preserves RX.
+    auto* p4_insn = reinterpret_cast<uint32_t*>(base + 4 * vm::kPage);
+    p4_insn[0] = 0x528002a0u;  // mov w0, #21
+    p4_insn[1] = 0xd65f03c0u;  // ret
+    __builtin___clear_cache(reinterpret_cast<char*>(base + 4 * vm::kPage),
+                            reinterpret_cast<char*>(base + 4 * vm::kPage + 8));
+    memobj::on_protect(base + 4 * vm::kPage, vm::kPage, PROT_READ | PROT_EXEC);
+    check(mprotect(reinterpret_cast<void*>(base + 4 * vm::kPage), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+          "anon_rw: mprotect page 4 RX");
+    using Fn = int (*)();
+    uint64_t sz4 = vm::kPage;
+    uint32_t port4 = 0;
+    int kr4 = memobj::make_entry(&sz4, base + 4 * vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC, 0, &port4);
+    check((kr4 == 0 || kr4 == 2) && reinterpret_cast<Fn>(base + 4 * vm::kPage)() == 21,
+          "anon_rw: on_protect invalidates fast path and preserves RX on page 4");
+    if (port4) ipc::port_deallocate(port4);
+
+    // Unmap page 6: must carve page 6 out of anon_rw so make_entry across [5..7] returns
+    // KERN_INVALID_ADDRESS (1).
+    vm::release(base + 6 * vm::kPage, vm::kPage);
+    uint64_t sz_hole = 3 * vm::kPage;
+    uint32_t port_hole = 0;
+    check(memobj::make_entry(&sz_hole, base + 5 * vm::kPage, PROT_READ | PROT_WRITE, 0, &port_hole) == 1 &&
+              port_hole == 0,
+          "anon_rw: on_unmap invalidates fast path so spanning unmapped page fails with KERN_INVALID_ADDRESS");
+
+    // Surviving left and right split pieces (page 0 and page 3) still work cleanly.
+    uint64_t sz0 = vm::kPage, sz3 = vm::kPage;
+    uint32_t port0 = 0, port3 = 0;
+    check(memobj::make_entry(&sz0, base, PROT_READ | PROT_WRITE, 0, &port0) == 0 &&
+              memobj::make_entry(&sz3, base + 3 * vm::kPage, PROT_READ | PROT_WRITE, 0, &port3) == 0,
+          "anon_rw: surviving split pieces make_entry cleanly");
+
+    vm::release(peer, vm::kPage);
+    vm::release(base, total);
+    ipc::port_deallocate(port0);
+    ipc::port_deallocate(port2);
+    ipc::port_deallocate(port3);
+  }
+
+  // 15. Large sparse (>= 256 KiB) private anonymous make_entry preserves dirty pages and
+  //     leaves untouched pages zero without faulting them in (both shared and VM_COPY).
+  {
+    const uint64_t src_va = 0x403200000ull;
+    const uint64_t peer_va = 0x403300000ull;
+    const uint64_t copy_va = 0x403400000ull;
+    const uint64_t big = 32 * vm::kPage;  // 512 KiB
+    if (mmap(reinterpret_cast<void*>(src_va), big, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap sparse test failed");
+    memobj::note_anon_rw(src_va, big);
+    auto* ps = reinterpret_cast<uint8_t*>(src_va);
+    ps[0] = 0x41;
+    ps[big - 1] = 0x5A;
+
+    // First take a VM_COPY snapshot (exercises pwrite_populated_pages on VM_COPY).
+    uint64_t csz = big;
+    uint32_t cport = 0;
+    check(memobj::make_entry(&csz, src_va, PROT_READ | PROT_WRITE | 0x200000u /*VM_COPY*/, 0, &cport) == 0,
+          "sparse 512K: VM_COPY make_entry succeeds");
+    uint64_t ceid = 0;
+    ipc::kobject_of(cport, &ceid);
+    uint64_t mc = copy_va;
+    check(memobj::map_entry(ceid, &mc, big, 0, 0, 0, true, PROT_READ | PROT_WRITE) == 0,
+          "sparse 512K: map VM_COPY entry");
+    auto* pc = reinterpret_cast<const uint8_t*>(copy_va);
+    bool mid_zero_copy = true;
+    for (uint64_t pg = 1; pg < 31; ++pg) {
+      if (pc[pg * vm::kPage] != 0) mid_zero_copy = false;
+    }
+    check(pc[0] == 0x41 && pc[big - 1] == 0x5A && mid_zero_copy,
+          "sparse 512K: VM_COPY preserves dirty endpoints and zero middle pages");
+
+    // Mutate src page 15, then create a shared entry (exercises pwrite_populated_pages on share).
+    ps[15 * vm::kPage + 123] = 0x77;
+    uint64_t ssz = big;
+    uint32_t sport = 0;
+    check(memobj::make_entry(&ssz, src_va, PROT_READ | PROT_WRITE, 0, &sport) == 0,
+          "sparse 512K: shared make_entry succeeds");
+    uint64_t seid = 0;
+    ipc::kobject_of(sport, &seid);
+    uint64_t mp = peer_va;
+    check(memobj::map_entry(seid, &mp, big, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "sparse 512K: map shared entry in peer");
+    auto* pp = reinterpret_cast<volatile uint8_t*>(peer_va);
+    check(pp[0] == 0x41 && pp[15 * vm::kPage + 123] == 0x77 && pp[big - 1] == 0x5A &&
+              pp[vm::kPage] == 0 && pc[15 * vm::kPage + 123] == 0,
+          "sparse 512K: shared entry matches dirty+zero pages and VM_COPY stays isolated");
+
+    vm::release(peer_va, big);
+    vm::release(copy_va, big);
+    vm::release(src_va, big);
+    ipc::port_deallocate(sport);
+    ipc::port_deallocate(cport);
+  }
+
+  // 16. Table & arena wrap-around stress: allocate/release > 4096 entries while keeping one
+  //     zero-port mapped keeper alive throughout.
+  {
+    const uint64_t keep_va = 0x403500000ull;
+    uint64_t ksz = 2 * vm::kPage;
+    uint32_t kport = 0;
+    check(memobj::make_entry(&ksz, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &kport) == 0,
+          "wrap stress: create keeper entry");
+    uint64_t keid = 0;
+    ipc::kobject_of(kport, &keid);
+    uint64_t mk = keep_va;
+    check(memobj::map_entry(keid, &mk, ksz, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "wrap stress: map keeper entry");
+    strcpy(reinterpret_cast<char*>(keep_va), "arena-keeper");
+    ipc::port_deallocate(kport);  // ports == 0, only live mapping protects it
+
+    int failed = 0;
+    for (int i = 0; i < 5000; ++i) {
+      uint64_t tsz = vm::kPage;
+      uint32_t tp = 0;
+      if (memobj::make_entry(&tsz, 0, PROT_READ | PROT_WRITE | 0x020000u, 0, &tp) != 0) {
+        ++failed;
+        continue;
+      }
+      ipc::port_deallocate(tp);
+    }
+    memobj::wait_for_collect();
+    check(failed == 0 && strcmp(reinterpret_cast<const char*>(keep_va), "arena-keeper") == 0,
+          "wrap stress: 5000 entries recycled cleanly while zero-port keeper kept its bytes");
+    vm::release(keep_va, ksz);
   }
 
   cleanup_dir(path::g_shm_dir);
