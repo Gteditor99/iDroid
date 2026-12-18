@@ -40,7 +40,7 @@ final class Gpu {
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     /** Whether ikernel and gpu-host may spin briefly for each other's GPU calls (kernel/gpu_shm.h). */
-    static final boolean SPIN = true;
+    static final boolean SPIN = false;
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
